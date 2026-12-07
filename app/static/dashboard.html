@@ -623,11 +623,25 @@ function formatBytes(bytes, decimals = 2) {
                             const cpu = data.cpu?.pct || 0;
                             const mem = data.mem?.pct || 0;
                             
-                            // Calculate average GPU utilization across all GPUs
+                            // Average GPU utilization for the chart; GPUs reporting
+                            // no util (null) are ignored instead of counted as 0
                             const gpus = data.gpus || [];
-                            const avgGpuUtil = gpus.length > 0 
-                                ? Math.round(gpus.reduce((sum, gpu) => sum + (gpu.util || 0), 0) / gpus.length)
+                            const utils = gpus.map(g => g.util).filter(u => u != null);
+                            const avgGpuUtil = utils.length > 0
+                                ? Math.round(utils.reduce((sum, u) => sum + u, 0) / utils.length)
                                 : 0;
+
+                            // One row per GPU and per CPU socket; a section is simply
+                            // absent when the server has no GPUs or a single socket
+                            const sockets = data.cpu?.sockets || [];
+                            const socketsHtml = sockets.length > 1
+                                ? sockets.map(sk => `
+                                    <div class="stat-row"><span class="stat-label">Socket ${sk.id}</span><span>${sk.pct.toFixed(0)}%</span></div>
+                                `).join('')
+                                : '';
+                            const gpusHtml = gpus.map((g, i) => `
+                                <div class="stat-row"><span class="stat-label">GPU ${g.index ?? i}</span><span>${g.util != null ? g.util.toFixed(0) + '%' : '–'}</span></div>
+                            `).join('');
 
                             let disksHtml = '';
                             if (data.disks && Array.isArray(data.disks)) {
@@ -638,8 +652,9 @@ function formatBytes(bytes, decimals = 2) {
                             
                             statsDiv.innerHTML = `
                                 <div class="stat-row"><span class="stat-label">CPU</span><span>${cpu.toFixed(0)}%</span></div>
+                                ${socketsHtml}
                                 <div class="stat-row"><span class="stat-label">Memory</span><span>${mem.toFixed(0)}%</span></div>
-                                <div class="stat-row"><span class="stat-label">GPU Utilization</span><span>${avgGpuUtil}%</span></div>
+                                ${gpusHtml}
                                 ${disksHtml}
                                 <div class="stat-row"><span class="stat-label">Uptime</span><span>${formatUptime(data.uptime)}</span></div>
                             `;

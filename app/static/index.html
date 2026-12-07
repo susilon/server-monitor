@@ -81,6 +81,7 @@ function render(s) {
   push('rx', tot.rx); push('tx', tot.tx);
   let h = `<section><h2>CPU</h2><div class="big">${c.pct.toFixed(0)}%<small>${esc(c.model)}</small></div>
     <div class="row"><b>${c.physical} cores / ${c.threads} threads</b><span>${c.freq ? (c.freq / 1000).toFixed(2) + ' GHz' : ''}</span></div>
+    ${(c.sockets && c.sockets.length > 1) ? c.sockets.map(sk => `<div class="row"><b>Socket ${sk.id}</b><span>${sk.pct.toFixed(0)}% · ${sk.cores} threads</span></div>`).join('') : ''}
     ${spark(H.cpu, 100)}
     <div class="cores">${c.cores.map(p => `<div class="core" title="${p}%"><i class="${lvl(p)}" style="height:${p}%"></i></div>`).join('')}</div></section>
   <section><h2>Memory</h2><div class="big">${m.pct.toFixed(0)}%<small>${bytes(m.used)} of ${bytes(m.total)}</small></div>

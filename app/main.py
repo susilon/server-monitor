@@ -114,6 +114,49 @@ def cpu_model():
     return "CPU"
 
 
+def cpu_socket_map():
+    """Socket (physical package) id per logical CPU, in /proc/stat CPU order.
+
+    Returns [] when 'physical id' is missing or unusable (ARM, some VMs), so the
+    per-socket view is skipped rather than guessed.
+    """
+    text = read(f"{HOST}/proc/cpuinfo") or read("/proc/cpuinfo")
+    ids, n = [], -1
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("processor"):
+            parts = line.split(":", 1)
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                n = int(parts[1].strip())
+                while len(ids) <= n:
+                    ids.append(0)
+        elif n >= 0 and line.startswith("physical id"):
+            parts = line.split(":", 1)
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                ids[n] = int(parts[1].strip())
+    return ids
+
+
+def cpu_sockets(sock_map, cores):
+    """Group per-core usage samples by physical socket.
+
+    Returns [] when the topology is unknown, when the map doesn't line up with
+    the per-core samples, or when there is only one socket - the UI shows
+    per-socket rows only on multi-socket hosts.
+    """
+    if not sock_map or len(sock_map) != len(cores):
+        return []
+    agg = {}
+    for sid, pct in zip(sock_map, cores):
+        a = agg.setdefault(sid, [0.0, 0])
+        a[0] += pct
+        a[1] += 1
+    if len(agg) < 2:
+        return []
+    return [{"id": sid, "pct": round(v[0] / v[1], 1), "cores": v[1]}
+            for sid, v in sorted(agg.items())]
+
+
 def num(v):
     try:
         return float(v)
@@ -124,7 +167,7 @@ def num(v):
 def nvidia_gpus():
     if not shutil.which("nvidia-smi"):
         return []
-    q = "index,name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,power.limit,fan.speed,clocks.sm,clocks.mem"
+    q = "index,gpu_uuid,name,temperature.gpu,utilization.gpu,memory.used,memory.total,power.draw,power.limit,fan.speed,clocks.sm,clocks.mem"
     try:
         out = subprocess.check_output(
             ["nvidia-smi", f"--query-gpu={q}", "--format=csv,noheader,nounits"], text=True, timeout=5)
@@ -133,21 +176,21 @@ def nvidia_gpus():
              "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=5).stdout
     except Exception:
         return []
-    keys = ["index", "name", "temp", "util", "vram_used", "vram_total", "power", "power_limit", "fan_pct", "clk_sm", "clk_mem"]
-    res = []
+    keys = ["index", "uuid", "name", "temp", "util", "vram_used", "vram_total", "power", "power_limit", "fan_pct", "clk_sm", "clk_mem"]
+    res, by_uuid = [], {}
     for line in out.strip().splitlines():
         g = dict(zip(keys, [x.strip() for x in line.split(",")]))
-        for k in keys[2:]:
+        uuid = g.pop("uuid")
+        for k in keys[3:]:  # temp..clk_mem are numeric; index and name stay strings
             g[k] = num(g[k])
         g["vendor"] = "NVIDIA"
+        g["procs"] = []
+        by_uuid[uuid] = g
         res.append(g)
-    apps = []
     for line in procs.strip().splitlines():
         p = [x.strip() for x in line.split(",")]
-        if len(p) == 4:
-            apps.append({"pid": p[1], "name": p[2].split()[0], "vram": num(p[3])})
-    if res:
-        res[0]["procs"] = apps  # not mapped per GPU; shown once
+        if len(p) == 4 and p[0] in by_uuid:
+            by_uuid[p[0]]["procs"].append({"pid": p[1], "name": p[2].split()[0], "vram": num(p[3])})
     return res
 
 
@@ -186,6 +229,7 @@ def amd_gpus():
             "power": power, "power_limit": h("power1_cap", 1e6),
             "fan_pct": None, "fan_rpm": h("fan1_input", 1, 0),
             "clk_sm": h("freq1_input", 1e6, 0), "clk_mem": h("freq2_input", 1e6, 0),
+            "procs": [],  # sysfs exposes no per-GPU process list
         })
     return res
 
@@ -233,6 +277,7 @@ def sampler():
         prev_t = time.time()
         psutil.cpu_percent(percpu=True)
         model = cpu_model()
+        sock_map = cpu_socket_map()
         hostname = read(f"{HOST}/etc/hostname").strip() or os.uname().nodename
         while True:
             time.sleep(INTERVAL)
@@ -256,9 +301,11 @@ def sampler():
                            "write_bps": (io.write_bytes - prev_io.write_bytes) / dt}
             vm, sw = psutil.virtual_memory(), psutil.swap_memory()
             freq = psutil.cpu_freq()
+            cores = psutil.cpu_percent(percpu=True)
             state.update({
                 "ready": True, "ts": now, "hostname": hostname, "uptime": now - psutil.boot_time(),
-                "cpu": {"model": model, "pct": psutil.cpu_percent(), "cores": psutil.cpu_percent(percpu=True),
+                "cpu": {"model": model, "pct": psutil.cpu_percent(), "cores": cores,
+                        "sockets": cpu_sockets(sock_map, cores),
                         "load": os.getloadavg(), "freq": freq.current if freq else None,
                         "threads": psutil.cpu_count(), "physical": psutil.cpu_count(logical=False)},
                 "mem": {"total": vm.total, "used": vm.total - vm.available, "available": vm.available,

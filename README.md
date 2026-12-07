@@ -2,14 +2,14 @@
 
 A small self-hosted dashboard that shows the live status of the **host** machine it runs on, even though the app itself runs inside a Docker container.
 
-- CPU: total and per-core usage, frequency, load average
+- CPU: total and per-core usage, frequency, load average, and per-socket usage on multi-socket hosts
 - Memory: used, available, swap
-- GPU: NVIDIA (via `nvidia-smi`) and AMD (via `/sys`), including VRAM, temperature, power, fan and clocks
+- GPU: every NVIDIA (via `nvidia-smi`) and AMD (via `/sys`) card individually — VRAM, temperature, power, fan, clocks, and the compute processes running on each one
 - Temperatures: every sensor the kernel exposes (CPU, NVMe, motherboard, GPU, and so on)
 - Disks: usage, available space and capacity per mounted filesystem, plus total read/write speed
 - Network: per-interface address, link state, speed, throughput, totals, errors and drops
 
-The server works on machines with an NVIDIA GPU, an AMD GPU, or no GPU at all. The GPU section is hidden when no supported GPU is found.
+The server works on machines with one or more NVIDIA GPUs, AMD GPUs, or no GPU at all — multi-GPU and multi-socket hosts are fully supported. The GPU section is hidden when no supported GPU is found.
 
 ## How it works
 
@@ -95,7 +95,7 @@ Notes:
 
 ## API
 
-`GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`. You can use it for your own scripts or alerting.
+`GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`. You can use it for your own scripts or alerting. `gpus` holds one entry per GPU, each with its own `procs` list (NVIDIA compute apps mapped by GPU UUID; empty for AMD GPUs). `cpu.sockets` groups per-core usage by physical socket and is non-empty only on multi-socket hosts.
 
 ### Authentication
 
@@ -166,7 +166,7 @@ server-monitor/
 - Linux only.
 - AMD support covers the `amdgpu` driver. Intel GPUs are not supported.
 - On AMD integrated graphics (APUs), VRAM is a small reserved slice of system RAM and does not reflect total graphics memory.
-- NVIDIA process names are listed once, not per GPU.
+- AMD GPUs expose no process list, so their `procs` is always empty.
 - Available sensors, labels and limits depend on the hardware and kernel drivers.
 - There is no history, alerting or persistence. Graphs show roughly the last two minutes in the open browser tab.
 

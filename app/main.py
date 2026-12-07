@@ -30,6 +30,20 @@ if AUTH_ENABLED and len(PASSWORD) < AUTH_MIN_LEN:
         "Set it in docker-compose.yml or the platform's environment variables, or "
         "unset it to run without a login screen (not recommended).")
 
+# ---- API key (optional) ----
+# Access key for GET /api/stats aimed at clients that cannot do the password
+# login: the aggregator dashboard, other app instances calling the API from
+# JavaScript, scripts, etc. If set, such clients must send it as
+# "Authorization: Bearer <key>" or "X-API-Key: <key>". Clients holding a valid
+# session cookie are unaffected. Leave unset/empty to disable key auth.
+API_KEY = os.environ.get("API_KEY", "")
+API_KEY_MIN_LEN = 8
+if API_KEY and len(API_KEY) < API_KEY_MIN_LEN:
+    raise SystemExit(
+        f"API_KEY must be at least {API_KEY_MIN_LEN} characters when set. "
+        "Use a longer key in docker-compose.yml / .env, or unset API_KEY to "
+        "disable API key authentication.")
+
 # Cookie session: the cookie value is HMAC(secret, expiry); the secret is random
 # per process, so sessions die on restart. Sessions last 7 days.
 COOKIE_NAME = "sm_session"
@@ -71,12 +85,14 @@ def login_allowed(ip):
 
 app = FastAPI()
 
-# CORS middleware - allow requests from dashboard origin
-dashboard_origin = os.environ.get("DASHBOARD_ORIGIN", "*")  # Default to wildcard for flexibility
+# CORS middleware - which origins may call the API from JavaScript. Comma-separated
+# list of exact origins, or "*" for any origin (default; no credentials allowed then).
+_allowed_origins = [o.strip() for o in os.environ.get("DASHBOARD_ORIGIN", "*").split(",") if o.strip()]
+_cors_wildcard = "*" in _allowed_origins
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[dashboard_origin] if dashboard_origin != "*" else ["*"],
-    allow_credentials=dashboard_origin != "*",
+    allow_origins=_allowed_origins,
+    allow_credentials=not _cors_wildcard,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -346,12 +362,31 @@ def _require_auth(request):
     return RedirectResponse("/login", status_code=302)
 
 
+def api_key_valid(request):
+    """True when the request carries the configured API key.
+
+    Accepted as "Authorization: Bearer <key>" or "X-API-Key: <key>".
+    Headers only on purpose - a key in the URL would leak into logs/history.
+    """
+    if not API_KEY:
+        return False
+    provided = request.headers.get("authorization", "")
+    if provided[:7].lower() == "bearer ":
+        provided = provided[7:].strip()
+    else:
+        provided = request.headers.get("x-api-key", "")
+    return bool(provided) and provided.isascii() and hmac.compare_digest(provided, API_KEY)
+
+
 @app.get("/api/stats")
 def stats(request: Request):
+    # API key first (machine access), then the session cookie (browser login).
+    if api_key_valid(request):
+        # Return current state directly - sampler already sets ready=True and all fields
+        return state
     err = _require_auth(request)
     if err:
         return err
-    # Return current state directly - sampler already sets ready=True and all fields
     return state
 
 

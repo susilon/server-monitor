@@ -1,6 +1,6 @@
 # TODO
 
-- [ ] login page
+- [x] login page
 - [ ] notification channel for alert
 - [ ] alert threshold settings
-- [ ] api key settings
+- [x] api key settings

@@ -215,15 +215,68 @@
         line-height: 1;
     }
 
-    /* Form Styles */
-    #serverForm {
-        display: none;
-        gap: 8px;
+    /* Add Server popup */
+    .modal-backdrop {
+        position: fixed;
+        inset: 0;
+        background: rgba(2, 6, 23, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 100;
+        padding: 16px;
+    }
+
+    .modal {
         background: var(--card-bg);
-        padding: 12px;
-        border: 1px solid var(--accent-color);
-        border-radius: 8px;
-        flex-wrap: wrap;
+        border: 1px solid var(--border-color);
+        border-radius: 12px;
+        padding: 24px;
+        width: min(440px, 100%);
+        box-shadow: var(--shadow);
+    }
+
+    .modal h2 {
+        margin: 0 0 4px;
+        font-size: 18px;
+        font-weight: 700;
+    }
+
+    .modal .hint {
+        margin: 0;
+        font-size: 0.8rem;
+        color: var(--secondary-text);
+    }
+
+    .modal label {
+        display: block;
+        margin: 14px 0 4px;
+        font-size: 0.8rem;
+        font-weight: 500;
+        color: var(--secondary-text);
+    }
+
+    .modal .optional {
+        font-weight: 400;
+        opacity: 0.7;
+    }
+
+    .modal input {
+        width: 100%;
+        box-sizing: border-box;
+    }
+
+    .modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+        margin-top: 20px;
+    }
+
+    .modal-actions button[type="submit"] {
+        background-color: var(--accent-color);
+        color: white;
+        border: none;
     }
 
     .theme-icon {
@@ -273,17 +326,33 @@
         <button id="exportSettingsBtn">Export</button>
         <button id="importSettingsBtn">Import</button>
         <input type="file" id="importSettingsInput" style="display:none" accept=".json">
-        <form id="serverForm">
-            <input type="text" id="srvName" placeholder="Name" required>
-            <input type="text" id="srvIp" placeholder="IP" required>
-            <input type="number" id="srvPort" placeholder="Port" required>
-            <button type="submit">Add</button>
-        </form>
     </div>
         </div>
     </header>
 
     <div id="grid" class="grid-container" style="--cards-per-row: 3;"></div>
+
+    <!-- Add Server popup -->
+    <div id="serverModal" class="modal-backdrop" style="display:none" role="dialog" aria-modal="true" aria-labelledby="serverModalTitle">
+        <div class="modal">
+            <h2 id="serverModalTitle">Add Server</h2>
+            <p class="hint">Aggregate stats from another server-monitor instance. The API key is only needed when that server has <code>API_KEY</code> set.</p>
+            <form id="serverForm">
+                <label for="srvName">Name</label>
+                <input type="text" id="srvName" placeholder="e.g. Web server" required>
+                <label for="srvIp">Host or IP</label>
+                <input type="text" id="srvIp" placeholder="e.g. 192.168.1.10" required>
+                <label for="srvPort">Port</label>
+                <input type="number" id="srvPort" placeholder="e.g. 8787" min="1" max="65535" required>
+                <label for="srvKey">API key <span class="optional">(optional)</span></label>
+                <input type="text" id="srvKey" placeholder="API_KEY set on that server, if any" autocomplete="off">
+                <div class="modal-actions">
+                    <button type="button" id="cancelServerBtn">Cancel</button>
+                    <button type="submit">Add Server</button>
+                </div>
+            </form>
+        </div>
+    </div>
 
     <script>
         const grid = document.getElementById('grid');
@@ -291,11 +360,13 @@
         const themeToggle = document.getElementById('themeToggle');
         const themeIcon = document.getElementById('themeIcon');
         const addServerBtn = document.getElementById('addServerBtn');
+        const serverModal = document.getElementById('serverModal');
         const serverForm = document.getElementById('serverForm');
 
         let servers = JSON.parse(localStorage.getItem('monitored_servers')) || [];
         let charts = {};
         let histories = {};
+        let pollTimers = [];
 
         // Theme Management
         function updateThemeUI(theme) {
@@ -325,25 +396,38 @@
             localStorage.setItem('aggregator_layout', e.target.value);
         });
 
-        // Server Management
-        addServerBtn.addEventListener('click', () => {
-            serverForm.style.display = serverForm.style.display === 'none' ? 'flex' : 'none';
-            addServerBtn.textContent = serverForm.style.display === 'none' ? 'Add Server' : 'Cancel';
+        // Server Management (Add Server popup)
+        function openServerModal() {
+            serverModal.style.display = 'flex';
+            document.getElementById('srvName').focus();
+        }
+
+        function closeServerModal() {
+            serverModal.style.display = 'none';
+            serverForm.reset();
+        }
+
+        addServerBtn.addEventListener('click', openServerModal);
+        document.getElementById('cancelServerBtn').addEventListener('click', closeServerModal);
+        serverModal.addEventListener('click', (e) => {
+            if (e.target === serverModal) closeServerModal(); // click outside
+        });
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape' && serverModal.style.display !== 'none') closeServerModal();
         });
 
         serverForm.addEventListener('submit', (e) => {
             e.preventDefault();
             const newSrv = {
                 id: Date.now().toString(),
-                name: document.getElementById('srvName').value,
-                ip: document.getElementById('srvIp').value,
-                port: document.getElementById('srvPort').value
+                name: document.getElementById('srvName').value.trim(),
+                ip: document.getElementById('srvIp').value.trim(),
+                port: document.getElementById('srvPort').value.trim(),
+                key: document.getElementById('srvKey').value.trim()
             };
             servers.push(newSrv);
             localStorage.setItem('monitored_servers', JSON.stringify(servers));
-            serverForm.reset();
-            serverForm.style.display = 'none';
-            addServerBtn.textContent = 'Add Server';
+            closeServerModal();
             renderDashboard();
         });
 
@@ -405,10 +489,16 @@
             renderDashboard();
         }
 
-        async function fetchStats(ip, port) {
+        async function fetchStats(srv) {
             try {
-                const response = await fetch(`http://${ip}:${port}/api/stats`, { credentials: 'include' });
-                if (response.status === 401) return { error: 'auth' };
+                // With an API key we authenticate via header and skip credentials,
+                // so it also works when the server's CORS origin is the wildcard *.
+                // Without a key we fall back to the session cookie (same-browser login).
+                const opts = srv.key
+                    ? { headers: { 'Authorization': `Bearer ${srv.key}` } }
+                    : { credentials: 'include' };
+                const response = await fetch(`http://${srv.ip}:${srv.port}/api/stats`, opts);
+                if (response.status === 401) return { error: srv.key ? 'key' : 'auth' };
                 if (!response.ok) return null;
                 return await response.json();
             } catch (e) {
@@ -462,6 +552,8 @@ function formatBytes(bytes, decimals = 2) {
         async function renderDashboard() {
             charts = {};
             histories = {};
+            pollTimers.forEach(clearInterval); // stop polls from the previous render
+            pollTimers = [];
             initDefaults();
             grid.innerHTML = '';
 
@@ -526,7 +618,7 @@ function formatBytes(bytes, decimals = 2) {
 
                 const poll = async () => {
                     try {
-                        const data = await fetchStats(srv.ip, srv.port);
+                        const data = await fetchStats(srv);
                         if (data && (data.ready || data.cpu || data.mem || data.disks)) {
                             const cpu = data.cpu?.pct || 0;
                             const mem = data.mem?.pct || 0;
@@ -562,6 +654,10 @@ function formatBytes(bytes, decimals = 2) {
                             charts[srv.id].data.datasets[1].data = history.map(h => h.mem);
                             charts[srv.id].data.datasets[2].data = history.map(h => h.gpu);
                             charts[srv.id].update('none');
+                        } else if (data && data.error === 'key') {
+                            statsDiv.innerHTML = `<div class="stat-row"><span class="stat-label">Error</span><span>Invalid API key</span></div>`;
+                            dot.classList.remove('on');
+                            statusTxt.textContent = 'Invalid API key';
                         } else if (data && data.error === 'auth') {
                             statsDiv.innerHTML = `<div class="stat-row"><span class="stat-label">Error</span><span>Locked</span></div>`;
                             dot.classList.remove('on');
@@ -580,7 +676,7 @@ function formatBytes(bytes, decimals = 2) {
                 };
 
                 poll();
-                setInterval(poll, 2000);
+                pollTimers.push(setInterval(poll, 2000));
             }
         }
 

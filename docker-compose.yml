@@ -17,6 +17,10 @@ services:
       # one (min 8 chars). Set MONITOR_PASSWORD in a .env file or your platform's
       # environment variables - do not commit the real value here.
       - MONITOR_PASSWORD=${MONITOR_PASSWORD:?Set MONITOR_PASSWORD (min 8 chars) in .env or platform settings}
+      # Optional API access key for GET /api/stats (min 8 chars). When set, clients
+      # without a login session must send it as "Authorization: Bearer <key>" or
+      # "X-API-Key: <key>" (used by the aggregator dashboard and external apps).
+      - API_KEY=${API_KEY:-}
     volumes:
       - /:/hostfs:ro,rslave   # host filesystems, read-only, submounts included
     # AMD GPUs are read from /sys (amdgpu driver), which the container already sees.

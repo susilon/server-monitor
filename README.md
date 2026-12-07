@@ -21,7 +21,7 @@ Browser  --polls every 2 s-->  GET /api/stats  -->  FastAPI + psutil (container)
                                                       '-- nvidia-smi             (NVIDIA GPU, optional)
 ```
 
-All page and API access is gated behind a password login (`MONITOR_PASSWORD`). Unauthenticated requests are redirected to a login screen; the API answers `401` until the browser holds a valid session cookie.
+All page and API access is gated behind a password login (`MONITOR_PASSWORD`). Unauthenticated requests are redirected to a login screen; the API answers `401` until the browser holds a valid session cookie. Clients that cannot do the password login (scripts, other app instances calling the API from JavaScript, the aggregator dashboard polling other servers) can authenticate with an optional `API_KEY` instead — see [API](#api).
 
 A background thread samples the host every `INTERVAL` seconds (default 2) and keeps the latest result in memory. Network and disk speeds are calculated from the difference between two samples. Nothing is written to disk and there is no database.
 
@@ -78,13 +78,14 @@ Set these as environment variables (a `.env` file next to the compose file, or C
 | `INTERVAL` | `2` | Seconds between samples. The browser polls every 2 seconds regardless. |
 | `HOST_ROOT` | `/hostfs` | Where the host filesystem is mounted inside the container. Change only if you change the volume. |
 | `DRM_PATH` | `/sys/class/drm` | Where AMD GPUs are read from. Mainly useful for testing. |
-| `DASHBOARD_ORIGIN` | `*` | CORS origin for dashboard-to-server requests. Set to your dashboard URL (e.g., `http://100.97.13.76:8787`) for production, or keep `*` for development. |
+| `DASHBOARD_ORIGIN` | `*` | CORS: which origins may call the API from JavaScript. A comma-separated list of exact origins (e.g., `http://100.97.13.76:8787,http://100.97.13.76:3000`) or `*` for any origin. Set it to your dashboard/app origins in production. |
+| `API_KEY` | — (optional) | API access key for `GET /api/stats` (min 8 chars). When set, clients without a login session must send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Used by the aggregator dashboard and external apps. The app refuses to start if it is set but shorter than 8 characters. Leave empty to disable. |
 
 ## Deploying on Coolify
 
 1. Create a new resource of type **Docker Compose** from your Git repository.
 2. Set **Docker Compose Location** to `/docker-compose.yml`, or `/docker-compose.nvidia.yml` on NVIDIA servers.
-3. Add `MONITOR_PASSWORD` under Environment Variables (required, minimum 8 characters), and `MONITOR_PORT` if 8787 is taken.
+3. Add `MONITOR_PASSWORD` under Environment Variables (required, minimum 8 characters), `API_KEY` if other apps or the aggregator dashboard should access the API (optional, minimum 8 characters), and `MONITOR_PORT` if 8787 is taken.
 4. Deploy, then open `http://<server-ip>:<MONITOR_PORT>` and sign in.
 
 Notes:
@@ -96,7 +97,25 @@ Notes:
 
 `GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`. You can use it for your own scripts or alerting.
 
-When `MONITOR_PASSWORD` is set, the API requires the session cookie: send `POST /login` with a form body `password=<password>` first (it sets the `sm_session` cookie), then call `/api/stats` with that cookie. Without it you get `401 {"detail": "Not authenticated"}`.
+### Authentication
+
+When `MONITOR_PASSWORD` is set, the API accepts either of these:
+
+1. **Session cookie** (browser login): send `POST /login` with a form body `password=<password>` first (it sets the `sm_session` cookie), then call `/api/stats` with that cookie.
+2. **API key** (for apps and scripts that can't do the login): when `API_KEY` is set, send it as a header — `Authorization: Bearer <key>` or `X-API-Key: <key>`:
+
+   ```bash
+   curl -H "Authorization: Bearer $API_KEY" http://server:8787/api/stats
+   ```
+
+   ```js
+   // From any other app, CORS permitting (see DASHBOARD_ORIGIN)
+   const res = await fetch('http://server:8787/api/stats', {
+     headers: { Authorization: `Bearer ${apiKey}` }
+   });
+   ```
+
+Without either you get `401 {"detail": "Not authenticated"}`. The API key is never accepted in the URL — headers only, so it doesn't leak into logs or browser history.
 
 ## Project structure
 
@@ -119,7 +138,8 @@ server-monitor/
   - The app **fails closed**: if `MONITOR_PASSWORD` is missing or shorter than 8 characters, it exits instead of starting unprotected. (Unset it deliberately only if you want to run without a login screen — not recommended.)
   - This is a single shared password, not user accounts. Anyone with it sees everything. Rotate it by changing the env var and restarting.
 - **Still keep it off the public internet.** The dashboard exposes hardware details, IP addresses, mount points and (on NVIDIA) GPU process names. The password protects access, but a strong password plus a private network (Tailscale, LAN, firewall, or a reverse proxy with TLS) is the right setup. Note the app serves plain HTTP, so passwords and session cookies are not encrypted in transit — put it behind TLS if it must cross a network you don't control.
-- **Aggregator dashboard:** the multi-server dashboard fetches each server's `/api/stats` from the browser with `credentials: 'include'`, so a server signed into in the same browser works automatically. A server with a different password shows "Password required" until you open it in a tab and sign in there (cookies are per-origin).
+- **Aggregator dashboard:** the multi-server dashboard fetches each server's `/api/stats` from the browser. When you add a server you can enter its API key (the `API_KEY` env var on that server); the dashboard then authenticates with an `Authorization: Bearer <key>` header, which works cross-origin even when the server requires a key. Without a key it falls back to the session cookie (`credentials: 'include'`), so a server signed into in the same browser works automatically. A server with a different password shows "Password required" until you open it in a tab and sign in there (cookies are per-origin).
+- **API keys live in the browser:** keys entered in the Add Server popup are stored in the browser's localStorage and are included in the file downloaded via **Export** — treat an exported settings file as a secret.
 - The container runs as root with the host filesystem mounted read-only, the host PID namespace, the host network, and `SYS_PTRACE`. This access is what makes host monitoring possible, but it is broad. Do not expose the container to the internet, and do not add other services to it.
 - The app only reads data. It does not write to the host filesystem or run commands from user input.
 - **CORS Configuration:** The backend allows cross-origin requests from the dashboard. In production, set `DASHBOARD_ORIGIN` to your dashboard's exact origin (e.g., `http://100.97.13.76:8787`) instead of the wildcard `*`. This prevents unauthorized servers from accessing your monitoring data.
@@ -131,7 +151,8 @@ server-monitor/
 | Container exits immediately with `MONITOR_PASSWORD must be at least 8 characters` | Set `MONITOR_PASSWORD` in a `.env` file next to the compose file, or in your platform's environment variables. |
 | `required variable MONITOR_PASSWORD is missing a value` from `docker compose config`/`up` | Same as above: the compose file requires `MONITOR_PASSWORD` to be set. |
 | Login screen loops back to itself | Cookies are blocked for the site, or you are mixing HTTP/HTTPS. Try a private window or check browser cookie settings. |
-| Aggregator card shows "Password required" | That server has a different password. Open it in a new tab (`http://<ip>:<port>`), sign in there, then reload the dashboard. |
+| Aggregator card shows "Password required" | That server has a different password. Open it in a new tab (`http://<ip>:<port>`), sign in there, then reload the dashboard. Or add its `API_KEY` instead — see the API section. |
+| Aggregator card shows "Invalid API key" | The key entered for that server doesn't match its `API_KEY` env var. Remove the card (×) and add the server again with the correct key. |
 | Port already in use | Another service has the port. Check with `ss -tlnp \| grep <port>` and change `MONITOR_PORT`. |
 | `could not select device driver "nvidia"` | You used the NVIDIA file on a server without nvidia-container-toolkit, or without an NVIDIA GPU. Use `docker-compose.yml` or install the toolkit. |
 | GPU section missing on an NVIDIA server | You are using `docker-compose.yml` instead of `docker-compose.nvidia.yml`, or `nvidia-smi` fails on the host. |

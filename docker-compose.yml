@@ -13,6 +13,10 @@ services:
       - INTERVAL=2
       - HOST_ROOT=/hostfs
       - DASHBOARD_ORIGIN=${DASHBOARD_ORIGIN:-*}
+      # Password for the login screen. REQUIRED: the app refuses to start without
+      # one (min 8 chars). Set MONITOR_PASSWORD in a .env file or your platform's
+      # environment variables - do not commit the real value here.
+      - MONITOR_PASSWORD=${MONITOR_PASSWORD:?Set MONITOR_PASSWORD (min 8 chars) in .env or platform settings}
     volumes:
       - /:/hostfs:ro,rslave   # host filesystems, read-only, submounts included
     # AMD GPUs are read from /sys (amdgpu driver), which the container already sees.

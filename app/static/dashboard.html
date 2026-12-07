@@ -407,7 +407,9 @@
 
         async function fetchStats(ip, port) {
             try {
-                const response = await fetch(`http://${ip}:${port}/api/stats`);
+                const response = await fetch(`http://${ip}:${port}/api/stats`, { credentials: 'include' });
+                if (response.status === 401) return { error: 'auth' };
+                if (!response.ok) return null;
                 return await response.json();
             } catch (e) {
                 return null;
@@ -490,7 +492,7 @@ function formatBytes(bytes, decimals = 2) {
                         </div>
                     </div>
                     <div class="card-footer">
-                        <a href="http://${srv.ip}:${srv.port}" target="_blank" class="detail-link">Detail View</a>
+                        <a href="http://${srv.ip}:${srv.port}" target="_blank" rel="noopener" class="detail-link">Detail View</a>
                     </div>
                 `;
                 grid.appendChild(card);
@@ -560,6 +562,10 @@ function formatBytes(bytes, decimals = 2) {
                             charts[srv.id].data.datasets[1].data = history.map(h => h.mem);
                             charts[srv.id].data.datasets[2].data = history.map(h => h.gpu);
                             charts[srv.id].update('none');
+                        } else if (data && data.error === 'auth') {
+                            statsDiv.innerHTML = `<div class="stat-row"><span class="stat-label">Error</span><span>Locked</span></div>`;
+                            dot.classList.remove('on');
+                            statusTxt.textContent = 'Password required';
                         } else {
                             statsDiv.innerHTML = `<div class="stat-row"><span class="stat-label">Error</span><span>Offline</span></div>`;
                             dot.classList.remove('on');

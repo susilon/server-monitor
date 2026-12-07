@@ -21,6 +21,8 @@ Browser  --polls every 2 s-->  GET /api/stats  -->  FastAPI + psutil (container)
                                                       '-- nvidia-smi             (NVIDIA GPU, optional)
 ```
 
+All page and API access is gated behind a password login (`MONITOR_PASSWORD`). Unauthenticated requests are redirected to a login screen; the API answers `401` until the browser holds a valid session cookie.
+
 A background thread samples the host every `INTERVAL` seconds (default 2) and keeps the latest result in memory. Network and disk speeds are calculated from the difference between two samples. Nothing is written to disk and there is no database.
 
 To see the host instead of the container, `docker-compose.yml` uses:
@@ -40,6 +42,15 @@ To see the host instead of the container, `docker-compose.yml` uses:
 
 ## Quick start
 
+Set a password first (minimum 8 characters). The app **refuses to start** without one, so it can never be exposed unauthenticated by accident. Put it in a `.env` file next to the compose file, or export it in your shell:
+
+```bash
+cp .env.example .env
+# then edit .env and set MONITOR_PASSWORD to something long and unique
+```
+
+`.env` is git-ignored, so your real password never lands in the repo.
+
 ### Server with no GPU, or with an AMD GPU
 
 ```bash
@@ -52,7 +63,7 @@ docker compose up -d --build
 docker compose -f docker-compose.nvidia.yml up -d --build
 ```
 
-Use one file or the other, not both. Then open `http://<server-ip>:8787`.
+Use one file or the other, not both. Then open `http://<server-ip>:8787` and sign in with the password from `MONITOR_PASSWORD`.
 
 To stop it: `docker compose down` (add `-f docker-compose.nvidia.yml` if you used that file).
 
@@ -62,6 +73,7 @@ Set these as environment variables (a `.env` file next to the compose file, or C
 
 | Variable | Default | Description |
 |---|---|---|
+| `MONITOR_PASSWORD` | — (required) | Password for the login screen. Minimum 8 characters; the app refuses to start if it is missing or too short. Keep it out of Git — use a `.env` file or your platform's environment variables. |
 | `MONITOR_PORT` | `8787` | Port the dashboard listens on. Because the container uses host networking, this must be free on the host. |
 | `INTERVAL` | `2` | Seconds between samples. The browser polls every 2 seconds regardless. |
 | `HOST_ROOT` | `/hostfs` | Where the host filesystem is mounted inside the container. Change only if you change the volume. |
@@ -72,8 +84,8 @@ Set these as environment variables (a `.env` file next to the compose file, or C
 
 1. Create a new resource of type **Docker Compose** from your Git repository.
 2. Set **Docker Compose Location** to `/docker-compose.yml`, or `/docker-compose.nvidia.yml` on NVIDIA servers.
-3. Add `MONITOR_PORT` under Environment Variables if 8787 is taken.
-4. Deploy, then open `http://<server-ip>:<MONITOR_PORT>`.
+3. Add `MONITOR_PASSWORD` under Environment Variables (required, minimum 8 characters), and `MONITOR_PORT` if 8787 is taken.
+4. Deploy, then open `http://<server-ip>:<MONITOR_PORT>` and sign in.
 
 Notes:
 - Host networking bypasses Coolify's proxy, so a domain set in the Coolify UI will not route to this app. Use the IP and port, or add your own Traefik/Caddy route to `host-ip:port`.
@@ -83,6 +95,8 @@ Notes:
 ## API
 
 `GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`. You can use it for your own scripts or alerting.
+
+When `MONITOR_PASSWORD` is set, the API requires the session cookie: send `POST /login` with a form body `password=<password>` first (it sets the `sm_session` cookie), then call `/api/stats` with that cookie. Without it you get `401 {"detail": "Not authenticated"}`.
 
 ## Project structure
 
@@ -100,7 +114,12 @@ server-monitor/
 
 ## Security
 
-- **There is no authentication.** The dashboard exposes hardware details, IP addresses, mount points and (on NVIDIA) GPU process names. Keep it on a private network such as Tailscale or your LAN, firewall the port, or put it behind a reverse proxy with authentication.
+- **Password login.** The app is protected by a password set with `MONITOR_PASSWORD` (minimum 8 characters). Unauthenticated visitors are redirected to a login screen, and `GET /api/stats` returns `401` until they sign in. Signing in sets a 7-day session cookie (HttpOnly, SameSite=Lax); the session secret is random per process, so restarting the container signs everyone out. Login is rate-limited to 20 attempts per 15 minutes per IP.
+  - The password is compared in constant time and never logged.
+  - The app **fails closed**: if `MONITOR_PASSWORD` is missing or shorter than 8 characters, it exits instead of starting unprotected. (Unset it deliberately only if you want to run without a login screen — not recommended.)
+  - This is a single shared password, not user accounts. Anyone with it sees everything. Rotate it by changing the env var and restarting.
+- **Still keep it off the public internet.** The dashboard exposes hardware details, IP addresses, mount points and (on NVIDIA) GPU process names. The password protects access, but a strong password plus a private network (Tailscale, LAN, firewall, or a reverse proxy with TLS) is the right setup. Note the app serves plain HTTP, so passwords and session cookies are not encrypted in transit — put it behind TLS if it must cross a network you don't control.
+- **Aggregator dashboard:** the multi-server dashboard fetches each server's `/api/stats` from the browser with `credentials: 'include'`, so a server signed into in the same browser works automatically. A server with a different password shows "Password required" until you open it in a tab and sign in there (cookies are per-origin).
 - The container runs as root with the host filesystem mounted read-only, the host PID namespace, the host network, and `SYS_PTRACE`. This access is what makes host monitoring possible, but it is broad. Do not expose the container to the internet, and do not add other services to it.
 - The app only reads data. It does not write to the host filesystem or run commands from user input.
 - **CORS Configuration:** The backend allows cross-origin requests from the dashboard. In production, set `DASHBOARD_ORIGIN` to your dashboard's exact origin (e.g., `http://100.97.13.76:8787`) instead of the wildcard `*`. This prevents unauthorized servers from accessing your monitoring data.
@@ -109,6 +128,10 @@ server-monitor/
 
 | Problem | Likely cause and fix |
 |---|---|
+| Container exits immediately with `MONITOR_PASSWORD must be at least 8 characters` | Set `MONITOR_PASSWORD` in a `.env` file next to the compose file, or in your platform's environment variables. |
+| `required variable MONITOR_PASSWORD is missing a value` from `docker compose config`/`up` | Same as above: the compose file requires `MONITOR_PASSWORD` to be set. |
+| Login screen loops back to itself | Cookies are blocked for the site, or you are mixing HTTP/HTTPS. Try a private window or check browser cookie settings. |
+| Aggregator card shows "Password required" | That server has a different password. Open it in a new tab (`http://<ip>:<port>`), sign in there, then reload the dashboard. |
 | Port already in use | Another service has the port. Check with `ss -tlnp \| grep <port>` and change `MONITOR_PORT`. |
 | `could not select device driver "nvidia"` | You used the NVIDIA file on a server without nvidia-container-toolkit, or without an NVIDIA GPU. Use `docker-compose.yml` or install the toolkit. |
 | GPU section missing on an NVIDIA server | You are using `docker-compose.yml` instead of `docker-compose.nvidia.yml`, or `nvidia-smi` fails on the host. |

@@ -14,11 +14,15 @@ h1{font-size:20px;margin:0;font-weight:650}
 header span{color:var(--muted)}
 #dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--crit);margin-right:6px}
 #dot.on{background:var(--ok)}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;padding:20px 24px}
-section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-width:0}
-.usage-grid{grid-column:1/-1;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:8px;grid-auto-flow:dense;gap:12px;padding:20px 24px}
+section{grid-column:span var(--card-columns,6);grid-row-end:span var(--card-rows,10);position:relative;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px 16px 26px;min-width:0;min-height:0}
+h2{cursor:grab;touch-action:none;user-select:none}
+h2:active{cursor:grabbing}
+.resize-handle{position:absolute;right:4px;bottom:3px;width:20px;height:20px;padding:0;border:0;background:none;color:var(--muted);font:inherit;font-size:16px;line-height:20px;cursor:nwse-resize;touch-action:none}
+.resize-handle:hover{color:var(--text)}
+.is-dragging{opacity:.55;pointer-events:none}
 .table-scroll{overflow-x:auto}
-@media(max-width:720px){.usage-grid{grid-template-columns:1fr}}
+@media(max-width:720px){main{grid-template-columns:repeat(12,minmax(0,1fr));padding:16px 12px}main>section{grid-column:span 12!important}}
 h2{font-size:14px;margin:0 0 12px;font-weight:600;color:var(--muted)}
 .big{font-size:34px;font-weight:650;line-height:1}
 .big small{font-size:14px;color:var(--muted);font-weight:400;margin-left:6px}
@@ -52,6 +56,7 @@ th{color:var(--muted)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nu
   <span id="up"></span><span id="load"></span>
   <div style="margin-left:auto; display:flex; gap:12px; align-items:center">
     <button id="themeToggle" style="background:none;border:none;color:var(--text);cursor:pointer;font-size:20px;padding:0;">🌓</button>
+    <span class="muted" style="font-size:12px">Drag titles to move · resize from corner</span>
     <a href="/dashboard" style="color:var(--ok); text-decoration:none; border:1px solid var(--ok); padding:4px 8px; border-radius:4px; font-size:12px;">Aggregator</a>
   </div>
 </header>
@@ -71,6 +76,104 @@ function spark(arr, max, cls = '') {
 function dur(s) { const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return `${d ? d + 'd ' : ''}${h}h ${m}m` }
 const tcls = (t, hi, cr) => cr && t >= cr ? 'crit' : hi && t >= hi ? 'warn' : t >= 85 ? 'crit' : t >= 70 ? 'warn' : '';
 
+const LAYOUT_KEY = 'server_status_layout_v1';
+const GRID_COLUMNS = 12, GRID_ROW_HEIGHT = 8, GRID_GAP = 12;
+function loadLayout() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY));
+    if (saved && Array.isArray(saved.order) && saved.cards && typeof saved.cards === 'object' && !Array.isArray(saved.cards)) return saved;
+  } catch {}
+  return {order: [], cards: {}};
+}
+const layout = loadLayout();
+let interaction = null;
+function cardSettings(id) {
+  const saved = layout.cards[id] || {};
+  return {columns: Math.max(1, Math.min(GRID_COLUMNS, Number(saved.columns) || 6)), height: saved.height === 2 ? 2 : 1};
+}
+function measureCardRows(card) {
+  card.style.gridRowEnd = 'span 1';
+  return Math.max(1, Math.ceil((card.scrollHeight + GRID_GAP) / (GRID_ROW_HEIGHT + GRID_GAP)));
+}
+function applyCardLayout() {
+  const app = $('#app');
+  const cards = [...app.querySelectorAll(':scope > [data-card-id]')];
+  const order = new Map(layout.order.map((id, i) => [id, i]));
+  cards.sort((a, b) => (order.get(a.dataset.cardId) ?? Infinity) - (order.get(b.dataset.cardId) ?? Infinity));
+  cards.forEach(card => app.appendChild(card));
+  cards.forEach(card => {
+    const settings = cardSettings(card.dataset.cardId);
+    card.style.setProperty('--card-columns', settings.columns);
+    const rows = measureCardRows(card);
+    card.dataset.baseRows = rows;
+    card.style.gridRowEnd = `span ${rows * settings.height}`;
+    if (!card.querySelector('.resize-handle')) {
+      const handle = document.createElement('button');
+      handle.type = 'button';
+      handle.className = 'resize-handle';
+      handle.title = 'Drag to resize: width 1–12 columns, height 1× or 2×';
+      handle.setAttribute('aria-label', 'Resize card');
+      handle.textContent = '↘';
+      card.appendChild(handle);
+    }
+  });
+}
+function saveLayout() {
+  const app = $('#app');
+  const activeIds = [...app.querySelectorAll(':scope > [data-card-id]')].map(card => card.dataset.cardId);
+  layout.order = [...activeIds, ...layout.order.filter(id => !activeIds.includes(id))];
+  app.querySelectorAll(':scope > [data-card-id]').forEach(card => {
+    layout.cards[card.dataset.cardId] = {
+      columns: Number(card.style.getPropertyValue('--card-columns')) || 6,
+      height: Number(card.style.gridRowEnd.match(/\d+/)?.[0]) > Number(card.dataset.baseRows) ? 2 : 1
+    };
+  });
+  localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+}
+const app = $('#app');
+app.addEventListener('pointerdown', e => {
+  const card = e.target.closest('[data-card-id]');
+  if (!card || e.button !== 0) return;
+  const resizing = e.target.closest('.resize-handle');
+  if (!resizing && !e.target.closest('h2')) return;
+  interaction = {
+    pointerId: e.pointerId, card, mode: resizing ? 'resize' : 'move',
+    x: e.clientX, y: e.clientY, columns: cardSettings(card.dataset.cardId).columns,
+    height: cardSettings(card.dataset.cardId).height,
+    baseHeight: Number(card.dataset.baseRows) * (GRID_ROW_HEIGHT + GRID_GAP) - GRID_GAP
+  };
+  if (resizing) e.preventDefault();
+  else card.classList.add('is-dragging');
+  app.setPointerCapture(e.pointerId);
+});
+app.addEventListener('pointermove', e => {
+  if (!interaction || e.pointerId !== interaction.pointerId) return;
+  const {card} = interaction;
+  if (interaction.mode === 'move') {
+    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-card-id]');
+    if (!target || target === card || target.parentElement !== app) return;
+    const rect = target.getBoundingClientRect();
+    app.insertBefore(card, e.clientY < rect.top + rect.height / 2 ? target : target.nextElementSibling);
+    return;
+  }
+  const columnWidth = (app.clientWidth - GRID_GAP * (GRID_COLUMNS - 1)) / GRID_COLUMNS;
+  const columns = Math.max(1, Math.min(GRID_COLUMNS, interaction.columns + Math.round((e.clientX - interaction.x) / (columnWidth + GRID_GAP))));
+  card.style.setProperty('--card-columns', columns);
+  const rows = measureCardRows(card);
+  card.dataset.baseRows = rows;
+  const deltaY = e.clientY - interaction.y;
+  const height = deltaY > interaction.baseHeight / 2 ? 2 : deltaY < -interaction.baseHeight / 2 ? 1 : interaction.height;
+  card.style.gridRowEnd = `span ${rows * height}`;
+});
+function endInteraction(e) {
+  if (!interaction || e.pointerId !== interaction.pointerId) return;
+  interaction.card.classList.remove('is-dragging');
+  interaction = null;
+  saveLayout();
+}
+app.addEventListener('pointerup', endInteraction);
+app.addEventListener('pointercancel', endInteraction);
+
 function render(s) {
   $('#host').textContent = s.hostname;
   $('#up').textContent = 'Up ' + dur(s.uptime);
@@ -80,13 +183,13 @@ function render(s) {
   push('cpu', c.pct); push('mem', m.pct);
   const tot = s.net.reduce((a, n) => (a.rx += n.rx_bps, a.tx += n.tx_bps, a), {rx: 0, tx: 0});
   push('rx', tot.rx); push('tx', tot.tx);
-  let h = `<section><h2>CPU</h2><div class="big">${c.pct.toFixed(0)}%<small>${esc(c.model)}</small></div>
+  let h = `<section data-card-id="cpu"><h2>CPU</h2><div class="big">${c.pct.toFixed(0)}%<small>${esc(c.model)}</small></div>
     <div class="row"><b>${c.physical} cores / ${c.threads} threads</b><span>${c.freq ? (c.freq / 1000).toFixed(2) + ' GHz' : ''}</span></div>
     ${(c.sockets && c.sockets.length > 1) ? c.sockets.map(sk => `<div class="row"><b>Socket ${sk.id}</b><span>${sk.pct.toFixed(0)}% · ${sk.cores} threads</span></div>`).join('') : ''}
     ${(dk && dk.available && dkList.length) ? `<div class="row"><b>Docker containers</b><span title="Sum of per-container CPU, relative to one core each">${dk.cpu_pct == null ? '–' : dk.cpu_pct.toFixed(0) + '%'} · ${dkList.length} running</span></div>` : ''}
     ${spark(H.cpu, 100)}
     <div class="cores">${c.cores.map(p => `<div class="core" title="${p}%"><i class="${lvl(p)}" style="height:${p}%"></i></div>`).join('')}</div></section>
-  <section><h2>Memory</h2><div class="big">${m.pct.toFixed(0)}%<small>${bytes(m.used)} of ${bytes(m.total)}</small></div>
+  <section data-card-id="memory"><h2>Memory</h2><div class="big">${m.pct.toFixed(0)}%<small>${bytes(m.used)} of ${bytes(m.total)}</small></div>
     <div class="row"><b>Available</b><span>${bytes(m.available)}</span></div>${bar(m.pct)}
     ${(dk && dk.available && dkList.length) ? `<div class="row"><b>Docker</b><span>${bytes(dk.mem_used)} · ${(dk.mem_used / m.total * 100).toFixed(0)}% of host</span></div>` : ''}
     <div class="row"><b>Swap</b><span>${bytes(m.swap_used)} of ${bytes(m.swap_total)}</span></div>${m.swap_total ? bar(m.swap_used / m.swap_total * 100) : ''}
@@ -94,7 +197,7 @@ function render(s) {
   if (s.gpus && s.gpus.length) s.gpus.forEach((g, i) => {
     const vp = g.vram_total ? g.vram_used / g.vram_total * 100 : 0;
     if (i === 0) push('gpu', g.util || 0);
-    h += `<section><h2>GPU ${g.index} <span class="muted">${esc(g.vendor)}</span></h2><div class="big">${g.util ?? '–'}%<small>${esc(g.name)}</small></div>
+    h += `<section data-card-id="gpu-${g.index}"><h2>GPU ${g.index} <span class="muted">${esc(g.vendor)}</span></h2><div class="big">${g.util ?? '–'}%<small>${esc(g.name)}</small></div>
       <div class="row"><b>VRAM</b><span>${g.vram_used} / ${g.vram_total} MiB</span></div>${bar(vp)}
       <div class="row"><b>Temperature</b><span class="t ${tcls(g.temp)}">${g.temp ?? '–'} °C</span></div>
       <div class="row"><b>Power</b><span>${g.power ?? '–'} / ${g.power_limit ?? '–'} W</span></div>
@@ -103,31 +206,33 @@ function render(s) {
       ${(g.procs || []).length ? `<table style="margin-top:10px">${g.procs.map(p => `<tr><td>${esc(p.name)} <span class="muted">${p.pid}</span></td><td class="n">${p.vram} MiB</td></tr>`).join('')}</table>` : ''}</section>`;
   });
   ;
-  if (dk && dk.available) h += `<section style="grid-column:1/-1"><h2>Docker${dkList.length ? ` <span style="float:right">${dkList.length} container${dkList.length === 1 ? '' : 's'} · CPU ${dk.cpu_pct == null ? '–' : dk.cpu_pct.toFixed(0) + '%'} · Memory ${bytes(dk.mem_used)}</span>` : ''}</h2>
+  if (dk && dk.available) h += `<section data-card-id="docker"><h2>Docker${dkList.length ? ` <span style="float:right">${dkList.length} container${dkList.length === 1 ? '' : 's'} · CPU ${dk.cpu_pct == null ? '–' : dk.cpu_pct.toFixed(0) + '%'} · Memory ${bytes(dk.mem_used)}</span>` : ''}</h2>
     ${dkList.length ? `<div class="table-scroll"><table>
     <tr><th>Container</th><th class="n" title="Share of one CPU core, like docker stats; can exceed 100%">CPU</th><th class="n">Memory</th><th style="width:26%">Usage</th></tr>
     ${dkList.map(r => { const lim = r.mem_limit || m.total, p = lim ? (r.mem_used || 0) / lim * 100 : 0;
       return `<tr><td>${esc(r.name)} <span class="muted">${r.id.slice(0, 12)}</span></td><td class="n">${r.cpu_pct == null ? '–' : r.cpu_pct.toFixed(0) + '%'}</td><td class="n">${bytes(r.mem_used)} / ${bytes(lim)}</td><td>${bar(p)}<span class="muted">${p.toFixed(0)}%</span></td></tr>`; }).join('')}
     </table></div>` : '<span class="muted">Docker is available but no containers are running.</span>'}</section>`;
   const ts = [...s.temps].sort((a, b) => b.cur - a.cur);
-  h += `<section><h2>Temperatures</h2>${ts.length ? `<div class="temps">${ts.map(t => `<div><span>${esc(t.label)} <em>${esc(t.chip)}</em></span><b class="t ${tcls(t.cur, t.high, t.crit)}">${t.cur.toFixed(0)} °C</b></div>`).join('')}</div>` : '<span class="muted">No sensors exposed to the container.</span>'}</section>`;
+  h += `<section data-card-id="temperatures"><h2>Temperatures</h2>${ts.length ? `<div class="temps">${ts.map(t => `<div><span>${esc(t.label)} <em>${esc(t.chip)}</em></span><b class="t ${tcls(t.cur, t.high, t.crit)}">${t.cur.toFixed(0)} °C</b></div>`).join('')}</div>` : '<span class="muted">No sensors exposed to the container.</span>'}</section>`;
   const io = s.disk_io;
-  h += `<div class="usage-grid"><section><h2>Disks${io.read_bps != null ? ` <span style="float:right">Read ${rate(io.read_bps)} · Write ${rate(io.write_bps)}</span>` : ''}</h2>
+  h += `<section data-card-id="disks"><h2>Disks${io.read_bps != null ? ` <span style="float:right">Read ${rate(io.read_bps)} · Write ${rate(io.write_bps)}</span>` : ''}</h2>
     <div class="table-scroll">
     <table><tr><th>Mount</th><th>Device</th><th class="n">Used</th><th class="n">Available</th><th class="n">Capacity</th><th style="width:22%">Usage</th></tr>
     ${s.disks.map(d => `<tr><td>${esc(d.mount)}</td><td class="muted">${esc(d.dev)} · ${d.fs}</td><td class="n">${bytes(d.used)}</td><td class="n">${bytes(d.free)}</td><td class="n">${bytes(d.total)}</td><td>${bar(d.pct)}<span class="muted">${d.pct}%</span></td></tr>`).join('')}</table></div></section>
-  <section><h2>Network <span style="float:right">↓ ${rate(tot.rx)} · ↑ ${rate(tot.tx)}</span></h2>
+  <section data-card-id="network"><h2>Network <span style="float:right">↓ ${rate(tot.rx)} · ↑ ${rate(tot.tx)}</span></h2>
     <div class="table-scroll">
     <table><tr><th>Interface</th><th>Address</th><th>State</th><th class="n">Down</th><th class="n">Up</th><th class="n">Total in / out</th><th class="n">Errors / drops</th></tr>
     ${s.net.map(n => `<tr><td>${esc(n.name)}</td><td>${esc(n.ip)}</td><td class="t ${n.up ? '' : 'crit'}">${n.up ? 'Up' + (n.speed ? ' ' + n.speed + ' Mbps' : '') : 'Down'}</td><td class="n">${rate(n.rx_bps)}</td><td class="n">${rate(n.tx_bps)}</td><td class="n">${bytes(n.rx_total)} / ${bytes(n.tx_total)}</td><td class="n">${n.errs} / ${n.drops}</td></tr>`).join('')}</table>
-    </div>${spark(H.rx, 0)}${spark(H.tx, 0, 'b')}</section></div>`;
+    </div>${spark(H.rx, 0)}${spark(H.tx, 0, 'b')}</section>`;
   $('#app').innerHTML = h;
+  applyCardLayout();
 }
 async function tick() {
   try {
     const s = await (await fetch('/api/stats', {cache: 'no-store'})).json();
     if (!s.ready) throw 0;
-    render(s); $('#dot').className = 'on'; $('#conn').textContent = 'Live';
+    if (!interaction) render(s);
+    $('#dot').className = 'on'; $('#conn').textContent = 'Live';
   } catch { $('#dot').className = ''; $('#conn').textContent = 'Disconnected' }
 }
 tick(); setInterval(tick, 2000);

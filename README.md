@@ -8,6 +8,7 @@ A small self-hosted dashboard that shows the live status of the **host** machine
 - Temperatures: every sensor the kernel exposes (CPU, NVMe, motherboard, GPU, and so on)
 - Disks: usage, available space and capacity per mounted filesystem, plus total read/write speed
 - Network: per-interface address, link state, speed, throughput, totals, errors and drops
+- Docker: per-container CPU and memory for every running container, read from the host's cgroup files — the same numbers `docker stats` reports, with no Docker socket involved
 
 The server works on machines with one or more NVIDIA GPUs, AMD GPUs, or no GPU at all — multi-GPU and multi-socket hosts are fully supported. The GPU section is hidden when no supported GPU is found.
 
@@ -16,14 +17,16 @@ The server works on machines with one or more NVIDIA GPUs, AMD GPUs, or no GPU a
 ```
 Browser  --polls every 2 s-->  GET /api/stats  -->  FastAPI + psutil (container)
                                                       |-- /proc, /sys            (CPU, memory, sensors, AMD GPU)
-                                                      |-- /hostfs (host / :ro)   (real disk list and usage)
+                                                      |-- /hostfs (host / :ro)   (real disk list and usage,
+                                                      |                           Docker container stats via
+                                                      |                           the host's cgroup files)
                                                       |-- host network namespace (NIC counters)
                                                       '-- nvidia-smi             (NVIDIA GPU, optional)
 ```
 
 All page and API access is gated behind a password login (`MONITOR_PASSWORD`). Unauthenticated requests are redirected to a login screen; the API answers `401` until the browser holds a valid session cookie. Clients that cannot do the password login (scripts, other app instances calling the API from JavaScript, the aggregator dashboard polling other servers) can authenticate with an optional `API_KEY` instead — see [API](#api).
 
-A background thread samples the host every `INTERVAL` seconds (default 2) and keeps the latest result in memory. Network and disk speeds are calculated from the difference between two samples. Nothing is written to disk and there is no database.
+A background thread samples the host every `INTERVAL` seconds (default 2) and keeps the latest result in memory. Network and disk speeds are calculated from the difference between two samples; container CPU usage works the same way, from the difference between two reads of each container's cgroup CPU counter. Nothing is written to disk and there is no database.
 
 To see the host instead of the container, `docker-compose.yml` uses:
 
@@ -78,6 +81,7 @@ Set these as environment variables (a `.env` file next to the compose file, or C
 | `INTERVAL` | `2` | Seconds between samples. The browser polls every 2 seconds regardless. |
 | `HOST_ROOT` | `/hostfs` | Where the host filesystem is mounted inside the container. Change only if you change the volume. |
 | `DRM_PATH` | `/sys/class/drm` | Where AMD GPUs are read from. Mainly useful for testing. |
+| `DOCKER_ROOT` | `/var/lib/docker` | Where the host's Docker metadata (container names) lives, on the host filesystem. Only change it if your Docker daemon uses a non-default data root; container stats are always read from the host's cgroup files under `/sys/fs/cgroup`. |
 | `DASHBOARD_ORIGIN` | `*` | CORS: which origins may call the API from JavaScript. A comma-separated list of exact origins (e.g., `http://100.97.13.76:8787,http://100.97.13.76:3000`) or `*` for any origin. Set it to your dashboard/app origins in production. |
 | `API_KEY` | — (optional) | API access key for `GET /api/stats` (min 8 chars). When set, clients without a login session must send it as `Authorization: Bearer <key>` or `X-API-Key: <key>`. Used by the aggregator dashboard and external apps. The app refuses to start if it is set but shorter than 8 characters. Leave empty to disable. |
 
@@ -95,7 +99,9 @@ Notes:
 
 ## API
 
-`GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`. You can use it for your own scripts or alerting. `gpus` holds one entry per GPU, each with its own `procs` list (NVIDIA compute apps mapped by GPU UUID; empty for AMD GPUs). `cpu.sockets` groups per-core usage by physical socket and is non-empty only on multi-socket hosts.
+`GET /api/stats` returns the latest sample as JSON. It returns `{"ready": false}` for the first couple of seconds after start. Useful keys: `hostname`, `uptime`, `cpu`, `mem`, `gpus`, `temps`, `disks`, `disk_io`, `net`, `docker`. You can use it for your own scripts or alerting. `gpus` holds one entry per GPU, each with its own `procs` list (NVIDIA compute apps mapped by GPU UUID; empty for AMD GPUs). `cpu.sockets` groups per-core usage by physical socket and is non-empty only on multi-socket hosts.
+
+`docker` is present whenever the host has Docker installed (`available: true/false`). When available, `containers` lists every running container with `id`, `name`, `cpu_pct` (share of one CPU core, like `docker stats` — `null` on the first sample after start, and it can exceed 100), `mem_used` (excluding reclaimable page cache) and `mem_limit` (`null` when the container has no memory limit), plus `cpu_pct` and `mem_used` totals across all containers. Container stats come from the host's cgroup files, so they work with cgroup v1 and v2 and with both the systemd and cgroupfs cgroup drivers — no Docker socket or CLI is involved.
 
 ### Authentication
 
@@ -142,6 +148,7 @@ server-monitor/
 - **API keys live in the browser:** keys entered in the Add Server popup are stored in the browser's localStorage and are included in the file downloaded via **Export** — treat an exported settings file as a secret.
 - The container runs as root with the host filesystem mounted read-only, the host PID namespace, the host network, and `SYS_PTRACE`. This access is what makes host monitoring possible, but it is broad. Do not expose the container to the internet, and do not add other services to it.
 - The app only reads data. It does not write to the host filesystem or run commands from user input.
+- **Docker container stats add no new access.** Per-container CPU and memory are read from the host's cgroup files (`/sys/fs/cgroup`) and container names from Docker's metadata files, both through the same read-only `/:/hostfs:ro` mount the monitor already uses. The Docker socket (`/var/run/docker.sock`) is deliberately **not** mounted — it would grant root-equivalent control of the host — and no Docker CLI is installed in the container.
 - **CORS Configuration:** The backend allows cross-origin requests from the dashboard. In production, set `DASHBOARD_ORIGIN` to your dashboard's exact origin (e.g., `http://100.97.13.76:8787`) instead of the wildcard `*`. This prevents unauthorized servers from accessing your monitoring data.
 
 ## Troubleshooting
@@ -159,6 +166,7 @@ server-monitor/
 | GPU section missing on an AMD server | The card is not using `amdgpu`, or `/sys/class/drm/card*/device/mem_info_vram_total` does not exist on the host. |
 | Few or no temperatures | The kernel is not exposing sensors. On the host, run `sudo sensors-detect` (lm-sensors) and load the suggested modules. |
 | Disk list empty or shows container disks | `pid: host`, `cap_add: SYS_PTRACE` or the `/hostfs` mount was removed or ignored by your platform. |
+| Docker card missing on a server that runs Docker | The `/:/hostfs:ro` mount was removed or ignored, the host's cgroup tree isn't reachable under `/hostfs/sys/fs/cgroup`, or Docker uses a non-default data root (set `DOCKER_ROOT`). Note: only Docker-managed containers are listed — containerd/Kubernetes workloads are not. |
 | Wrong network numbers | `network_mode: host` is not applied, so you are seeing the container's own network. |
 
 ## Limitations
@@ -167,6 +175,7 @@ server-monitor/
 - AMD support covers the `amdgpu` driver. Intel GPUs are not supported.
 - On AMD integrated graphics (APUs), VRAM is a small reserved slice of system RAM and does not reflect total graphics memory.
 - AMD GPUs expose no process list, so their `procs` is always empty.
+- Docker stats cover containers managed by the Docker daemon (cgroup v1 and v2, systemd and cgroupfs drivers). Containers run directly by containerd or Kubernetes are not listed, and a Docker daemon with a custom `cgroup-parent` outside the usual slices may be missed.
 - Available sensors, labels and limits depend on the hardware and kernel drivers.
 - There is no history, alerting or persistence. Graphs show roughly the last two minutes in the open browser tab.
 

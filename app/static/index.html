@@ -76,16 +76,19 @@ function render(s) {
   $('#up').textContent = 'Up ' + dur(s.uptime);
   $('#load').textContent = 'Load ' + s.cpu.load.map(x => x.toFixed(2)).join(' / ');
   const c = s.cpu, m = s.mem;
+  const dk = s.docker, dkList = (dk && dk.available && dk.containers) ? dk.containers : [];
   push('cpu', c.pct); push('mem', m.pct);
   const tot = s.net.reduce((a, n) => (a.rx += n.rx_bps, a.tx += n.tx_bps, a), {rx: 0, tx: 0});
   push('rx', tot.rx); push('tx', tot.tx);
   let h = `<section><h2>CPU</h2><div class="big">${c.pct.toFixed(0)}%<small>${esc(c.model)}</small></div>
     <div class="row"><b>${c.physical} cores / ${c.threads} threads</b><span>${c.freq ? (c.freq / 1000).toFixed(2) + ' GHz' : ''}</span></div>
     ${(c.sockets && c.sockets.length > 1) ? c.sockets.map(sk => `<div class="row"><b>Socket ${sk.id}</b><span>${sk.pct.toFixed(0)}% · ${sk.cores} threads</span></div>`).join('') : ''}
+    ${(dk && dk.available && dkList.length) ? `<div class="row"><b>Docker containers</b><span title="Sum of per-container CPU, relative to one core each">${dk.cpu_pct == null ? '–' : dk.cpu_pct.toFixed(0) + '%'} · ${dkList.length} running</span></div>` : ''}
     ${spark(H.cpu, 100)}
     <div class="cores">${c.cores.map(p => `<div class="core" title="${p}%"><i class="${lvl(p)}" style="height:${p}%"></i></div>`).join('')}</div></section>
   <section><h2>Memory</h2><div class="big">${m.pct.toFixed(0)}%<small>${bytes(m.used)} of ${bytes(m.total)}</small></div>
     <div class="row"><b>Available</b><span>${bytes(m.available)}</span></div>${bar(m.pct)}
+    ${(dk && dk.available && dkList.length) ? `<div class="row"><b>Docker</b><span>${bytes(dk.mem_used)} · ${(dk.mem_used / m.total * 100).toFixed(0)}% of host</span></div>` : ''}
     <div class="row"><b>Swap</b><span>${bytes(m.swap_used)} of ${bytes(m.swap_total)}</span></div>${m.swap_total ? bar(m.swap_used / m.swap_total * 100) : ''}
     ${spark(H.mem, 100)}</section>`;
   if (s.gpus && s.gpus.length) s.gpus.forEach((g, i) => {
@@ -100,6 +103,12 @@ function render(s) {
       ${(g.procs || []).length ? `<table style="margin-top:10px">${g.procs.map(p => `<tr><td>${esc(p.name)} <span class="muted">${p.pid}</span></td><td class="n">${p.vram} MiB</td></tr>`).join('')}</table>` : ''}</section>`;
   });
   ;
+  if (dk && dk.available) h += `<section><h2>Docker${dkList.length ? ` <span style="float:right">${dkList.length} container${dkList.length === 1 ? '' : 's'} · CPU ${dk.cpu_pct == null ? '–' : dk.cpu_pct.toFixed(0) + '%'} · Memory ${bytes(dk.mem_used)}</span>` : ''}</h2>
+    ${dkList.length ? `<div class="table-scroll"><table>
+    <tr><th>Container</th><th class="n" title="Share of one CPU core, like docker stats; can exceed 100%">CPU</th><th class="n">Memory</th><th style="width:26%">Usage</th></tr>
+    ${dkList.map(r => { const lim = r.mem_limit || m.total, p = lim ? (r.mem_used || 0) / lim * 100 : 0;
+      return `<tr><td>${esc(r.name)} <span class="muted">${r.id.slice(0, 12)}</span></td><td class="n">${r.cpu_pct == null ? '–' : r.cpu_pct.toFixed(0) + '%'}</td><td class="n">${bytes(r.mem_used)} / ${bytes(lim)}</td><td>${bar(p)}<span class="muted">${p.toFixed(0)}%</span></td></tr>`; }).join('')}
+    </table></div>` : '<span class="muted">Docker is available but no containers are running.</span>'}</section>`;
   const ts = [...s.temps].sort((a, b) => b.cur - a.cur);
   h += `<section><h2>Temperatures</h2>${ts.length ? `<div class="temps">${ts.map(t => `<div><span>${esc(t.label)} <em>${esc(t.chip)}</em></span><b class="t ${tcls(t.cur, t.high, t.crit)}">${t.cur.toFixed(0)} °C</b></div>`).join('')}</div>` : '<span class="muted">No sensors exposed to the container.</span>'}</section>`;
   const io = s.disk_io;

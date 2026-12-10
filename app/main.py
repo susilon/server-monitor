@@ -1,4 +1,4 @@
-import glob, hashlib, hmac, os, re, secrets, shlex, shutil, subprocess, threading, time
+import glob, hashlib, hmac, json, os, re, secrets, shlex, shutil, subprocess, threading, time
 from urllib.parse import parse_qs
 
 import psutil
@@ -13,6 +13,10 @@ REAL_FS = {"ext2", "ext3", "ext4", "xfs", "btrfs", "zfs", "vfat", "exfat", "ntfs
             "f2fs", "fuseblk", "nfs", "nfs4", "cifs"}
 SKIP_NIC = ("veth", "br-", "docker", "lo")
 DRM = os.environ.get("DRM_PATH", "/sys/class/drm")
+# Host cgroup tree and Docker metadata, both reached through the read-only /hostfs
+# mount - no Docker socket, CLI or extra privileges are involved.
+CGROUPS = f"{HOST}/sys/fs/cgroup"
+DOCKER_ROOT = os.environ.get("DOCKER_ROOT", "/var/lib/docker")
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
@@ -270,11 +274,125 @@ def disks():
     return res
 
 
+DOCKER_ID = re.compile(r"[0-9a-f]{64}")
+_docker_names = {}  # container id -> display name; names don't change, cache across samples
+
+
+def docker_cgroup_map():
+    """Map container id -> host cgroup directories, by scanning the host cgroup
+    tree once. Covers the systemd cgroup driver (docker-<id>.scope under any
+    .slice, including custom cgroup parents) and the cgroupfs driver
+    (.../docker/<id>), on both cgroup v1 and v2.
+    """
+    by_id = {}
+    for root, dirs, _ in os.walk(CGROUPS):
+        for name in dirs:
+            if name.startswith("docker-") and name.endswith(".scope"):
+                cid = name[len("docker-"):-len(".scope")]
+                if DOCKER_ID.fullmatch(cid):
+                    by_id.setdefault(cid, []).append(os.path.join(root, name))
+        if os.path.basename(root) == "docker":  # cgroupfs driver layout
+            for name in dirs:
+                if DOCKER_ID.fullmatch(name):
+                    by_id.setdefault(name, []).append(os.path.join(root, name))
+    return by_id
+
+
+def docker_container_name(cid, containers_dir):
+    """Container name from the host's Docker metadata, cached (names don't change)."""
+    if cid in _docker_names:
+        return _docker_names[cid]
+    name = cid[:12]
+    try:
+        with open(f"{containers_dir}/{cid}/config.v2.json") as f:
+            name = (json.load(f).get("Name") or "").lstrip("/") or cid[:12]
+    except Exception:
+        pass
+    if len(_docker_names) > 512:
+        _docker_names.clear()
+    _docker_names[cid] = name
+    return name
+
+
+def docker_stats(prev, dt):
+    """CPU and memory usage of running Docker containers.
+
+    Everything is read from the host through the mounts the monitor already has:
+    container names from the Docker metadata under DOCKER_ROOT, and usage from
+    the host's cgroup files (same numbers `docker stats` reports). `prev` maps
+    container id -> last CPU-usage counter (ns) for rate calculation; returns
+    (result, next_prev). cpu_pct is None until the second sample (no delta yet)
+    and can exceed 100 - it is a percentage of one core, like `docker stats`.
+    """
+    res = {"available": False, "containers": [], "cpu_pct": None, "mem_used": 0}
+    containers_dir = f"{HOST}{DOCKER_ROOT}/containers"
+    if not os.path.isdir(containers_dir) or not os.path.isdir(CGROUPS):
+        return res, prev
+    res["available"] = True
+    cg_map = docker_cgroup_map()
+    rows, nxt = [], {}
+    for cid in sorted(cg_map):
+        if cid not in _docker_names and not os.path.isdir(f"{containers_dir}/{cid}"):
+            continue  # not a Docker-managed container (e.g. containerd/Kubernetes)
+        try:
+            cpu_ns = mem_used = mem_limit = None
+            for d in cg_map[cid]:
+                if cpu_ns is None:  # cgroup v2 usage_usec (us), else v1 cpuacct.usage (ns)
+                    m = re.search(r"^usage_usec\s+(\d+)", read(f"{d}/cpu.stat"), re.M)
+                    if m:
+                        cpu_ns = int(m.group(1)) * 1000
+                    else:
+                        v = num(read(f"{d}/cpuacct.usage").strip())
+                        if v is not None:
+                            cpu_ns = int(v)
+                if mem_used is None:
+                    cur = num(read(f"{d}/memory.current").strip())
+                    if cur is None:
+                        cur = num(read(f"{d}/memory.usage_in_bytes").strip())
+                    if cur is not None:
+                        # like `docker stats`: exclude reclaimable page cache
+                        inactive = 0
+                        stat = read(f"{d}/memory.stat")
+                        for k in ("inactive_file", "total_inactive_file"):
+                            m = re.search(rf"^{k}\s+(\d+)", stat, re.M)
+                            if m:
+                                inactive = int(m.group(1))
+                                break
+                        mem_used = max(int(cur) - inactive, 0)
+                        lim = num(read(f"{d}/memory.max").strip())  # v2: "max" = unlimited
+                        if lim is None:
+                            lim = num(read(f"{d}/memory.limit_in_bytes").strip())
+                            if lim is not None and lim >= 2 ** 62:
+                                lim = None  # v1 "unlimited" is a huge sentinel value
+                        mem_limit = lim
+            if cpu_ns is None and mem_used is None:
+                continue
+            if cpu_ns is not None:
+                nxt[cid] = cpu_ns
+                if cid in prev:
+                    cpu_pct = round(max(cpu_ns - prev[cid], 0) / 1e9 / dt * 100, 1)
+                else:
+                    cpu_pct = None
+            else:
+                cpu_pct = None
+            rows.append({"id": cid, "name": docker_container_name(cid, containers_dir),
+                         "cpu_pct": cpu_pct, "mem_used": mem_used, "mem_limit": mem_limit})
+        except OSError:
+            continue  # container went away mid-sample
+    rows.sort(key=lambda r: r["mem_used"] or 0, reverse=True)
+    cpus = [r["cpu_pct"] for r in rows if r["cpu_pct"] is not None]
+    res["containers"] = rows
+    res["cpu_pct"] = round(sum(cpus), 1) if cpus else None
+    res["mem_used"] = sum(r["mem_used"] or 0 for r in rows)
+    return res, nxt
+
+
 def sampler():
     try:
         prev_net = psutil.net_io_counters(pernic=True)
         prev_io = psutil.disk_io_counters()
         prev_t = time.time()
+        prev_docker = {}
         psutil.cpu_percent(percpu=True)
         model = cpu_model()
         sock_map = cpu_socket_map()
@@ -302,6 +420,7 @@ def sampler():
             vm, sw = psutil.virtual_memory(), psutil.swap_memory()
             freq = psutil.cpu_freq()
             cores = psutil.cpu_percent(percpu=True)
+            docker_res, prev_docker = docker_stats(prev_docker, dt)
             state.update({
                 "ready": True, "ts": now, "hostname": hostname, "uptime": now - psutil.boot_time(),
                 "cpu": {"model": model, "pct": psutil.cpu_percent(), "cores": cores,
@@ -311,6 +430,7 @@ def sampler():
                 "mem": {"total": vm.total, "used": vm.total - vm.available, "available": vm.available,
                         "pct": vm.percent, "swap_total": sw.total, "swap_used": sw.used},
                 "gpus": gpus(), "temps": temps(), "disks": disks(), "disk_io": io_rate, "net": net,
+                "docker": docker_res,
             })
             prev_net, prev_io, prev_t = cur_net, io, now
     except Exception as e:

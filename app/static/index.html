@@ -17,9 +17,9 @@ header span{color:var(--muted)}
 #dot.on{background:var(--ok)}
 #app{padding:20px 24px}
 .grid-stack{margin:0}
+.grid-stack-item-content{cursor:grab}
+.grid-stack-item-content:active{cursor:grabbing}
 .status-card{min-height:100%;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-width:0}
-.status-card h2{cursor:grab;touch-action:none;user-select:none}
-.status-card h2:active{cursor:grabbing}
 .table-scroll{overflow-x:auto}
 @media(max-width:720px){
   #app{padding:16px 12px}
@@ -58,7 +58,7 @@ th{color:var(--muted)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nu
   <span id="up"></span><span id="load"></span>
   <div style="margin-left:auto; display:flex; gap:12px; align-items:center">
     <button id="themeToggle" style="background:none;border:none;color:var(--text);cursor:pointer;font-size:20px;padding:0;">🌓</button>
-    <span class="muted" style="font-size:12px">Drag titles to move · resize from corner</span>
+    <span class="muted" style="font-size:12px">Drag cards to move · resize from corner</span>
     <a href="/dashboard" style="color:var(--ok); text-decoration:none; border:1px solid var(--ok); padding:4px 8px; border-radius:4px; font-size:12px;">Aggregator</a>
   </div>
 </header>
@@ -79,7 +79,8 @@ function spark(arr, max, cls = '') {
 function dur(s) { const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return `${d ? d + 'd ' : ''}${h}h ${m}m` }
 const tcls = (t, hi, cr) => cr && t >= cr ? 'crit' : hi && t >= hi ? 'warn' : t >= 85 ? 'crit' : t >= 70 ? 'warn' : '';
 
-const LAYOUT_KEY = 'server_status_gridstack_layout_v1';
+const LAYOUT_KEY = 'server_status_gridstack_layout_v2';
+const PREVIOUS_GRID_LAYOUT_KEY = 'server_status_gridstack_layout_v1';
 const LEGACY_LAYOUT_KEY = 'server_status_layout_v1';
 const app = $('#app');
 let grid = null, gridInteracting = false, currentColumns = 12;
@@ -89,11 +90,20 @@ function readLayout() {
     if (saved && saved.layouts && typeof saved.layouts === 'object' && !Array.isArray(saved.layouts)) return saved;
   } catch {}
   try {
+    const previous = JSON.parse(localStorage.getItem(PREVIOUS_GRID_LAYOUT_KEY));
+    if (previous && previous.layouts && typeof previous.layouts === 'object' && !Array.isArray(previous.layouts)) {
+      return {layouts: Object.fromEntries(Object.entries(previous.layouts).map(([columns, items]) => [
+        columns,
+        Array.isArray(items) ? items.map(item => ({...item, h: Math.max(4, Number(item.h) || 4)})) : []
+      ]))};
+    }
+  } catch {}
+  try {
     const legacy = JSON.parse(localStorage.getItem(LEGACY_LAYOUT_KEY));
     if (legacy && Array.isArray(legacy.order) && legacy.cards && typeof legacy.cards === 'object') {
       return {layouts: {'12': legacy.order.map(id => {
         const card = legacy.cards[id] || {};
-          return {id, w: Math.max(1, Math.min(12, Number(card.columns) || 6)), h: 1, legacyHeight: card.height === 2 ? 2 : 1, autoPosition: true};
+          return {id, w: Math.max(1, Math.min(12, Number(card.columns) || 6)), h: card.height === 2 ? 8 : 4, autoPosition: true};
       })}};
     }
   } catch {}
@@ -106,9 +116,8 @@ function layoutFor(columns) {
     const widget = {
       id: item.id,
       w: Math.max(1, Math.min(columns, Number(item.w) || (columns === 1 ? 1 : 6))),
-      h: Math.max(1, Math.min(100, Number(item.h) || 1))
+      h: Math.max(1, Math.min(100, Number(item.h) || 4))
     };
-    if (item.legacyHeight === 2) widget.legacyHeight = 2;
     if (Number.isFinite(item.x) && Number.isFinite(item.y)) {
       widget.x = Math.max(0, Math.min(columns - widget.w, item.x));
       widget.y = Math.max(0, Math.min(10000, item.y));
@@ -133,8 +142,6 @@ function toGridWidget(section) {
   const content = document.createElement('div');
   content.className = 'grid-stack-item-content';
   section.className = 'status-card';
-  const heading = section.querySelector('h2');
-  if (heading) heading.classList.add('grid-drag-handle');
   content.appendChild(section);
   item.appendChild(content);
   return item;
@@ -164,7 +171,7 @@ function syncGrid(html) {
       cellHeight: 80,
       margin: 8,
       float: false,
-      draggable: {handle: '.grid-drag-handle'},
+      draggable: {handle: '.grid-stack-item-content'},
       resizable: {handles: 'se'},
       alwaysShowResizeHandle: 'mobile'
     }, app);
@@ -175,13 +182,9 @@ function syncGrid(html) {
     }
     widgets.forEach(widget => {
       const saved = initialLayout?.find(item => item.id === widget.dataset.cardId);
-      const options = saved || {id: widget.dataset.cardId, w: 6, h: 1, autoPosition: true};
+      const options = saved || {id: widget.dataset.cardId, w: 6, h: 4, autoPosition: true};
       app.appendChild(widget);
       grid.makeWidget(widget, options);
-      if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y)) {
-        grid.resizeToContent(widget);
-        if (options.legacyHeight === 2) grid.update(widget, {h: widget.gridstackNode.h * 2});
-      }
     });
     if (initialLayout?.every(item => Number.isFinite(item.x) && Number.isFinite(item.y))) grid.load(initialLayout);
     grid.on('dragstart resizestart', () => { gridInteracting = true });
@@ -197,14 +200,11 @@ function syncGrid(html) {
     const current = existing.get(widget.dataset.cardId);
     if (current) {
       current.querySelector('.status-card').innerHTML = widget.querySelector('.status-card').innerHTML;
-      const heading = current.querySelector('h2');
-      if (heading) heading.classList.add('grid-drag-handle');
       return;
     }
     app.appendChild(widget);
     const saved = layoutFor(grid.getColumn())?.find(item => item.id === widget.dataset.cardId);
-    grid.makeWidget(widget, saved || {id: widget.dataset.cardId, w: grid.getColumn() === 1 ? 1 : 6, h: 1, autoPosition: true});
-    grid.resizeToContent(widget);
+    grid.makeWidget(widget, saved || {id: widget.dataset.cardId, w: grid.getColumn() === 1 ? 1 : 6, h: 4, autoPosition: true});
   });
   existing.forEach((widget, id) => {
     if (!incomingIds.has(id)) grid.removeWidget(widget);

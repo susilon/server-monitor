@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Server status</title>
+<link rel="stylesheet" href="/static/vendor/gridstack.min.css">
 <style>
 :root{color-scheme:dark;--bg:#0e1319;--panel:#161d26;--line:#243040;--text:#d9e2ec;--muted:#7f90a3;--ok:#4cc3d9;--warn:#f2b84b;--crit:#ef6b5f}
 body[data-theme="light"]{--bg:#eef2f6;--panel:#fff;--line:#d5dde6;--text:#17212b;--muted:#5d6e80;--ok:#0e8aa3;--warn:#b7791f;--crit:#c53030;color-scheme:light}
@@ -14,15 +15,16 @@ h1{font-size:20px;margin:0;font-weight:650}
 header span{color:var(--muted)}
 #dot{display:inline-block;width:9px;height:9px;border-radius:50%;background:var(--crit);margin-right:6px}
 #dot.on{background:var(--ok)}
-main{display:grid;grid-template-columns:repeat(12,minmax(0,1fr));grid-auto-rows:8px;grid-auto-flow:dense;gap:12px;padding:20px 24px}
-section{grid-column:span var(--card-columns,6);grid-row-end:span var(--card-rows,10);position:relative;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px 16px 26px;min-width:0;min-height:0}
-h2{cursor:grab;touch-action:none;user-select:none}
-h2:active{cursor:grabbing}
-.resize-handle{position:absolute;right:4px;bottom:3px;width:20px;height:20px;padding:0;border:0;background:none;color:var(--muted);font:inherit;font-size:16px;line-height:20px;cursor:nwse-resize;touch-action:none}
-.resize-handle:hover{color:var(--text)}
-.is-dragging{opacity:.55;pointer-events:none}
+#app{padding:20px 24px}
+.grid-stack{margin:0}
+.status-card{min-height:100%;background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:16px;min-width:0}
+.status-card h2{cursor:grab;touch-action:none;user-select:none}
+.status-card h2:active{cursor:grabbing}
 .table-scroll{overflow-x:auto}
-@media(max-width:720px){main{grid-template-columns:repeat(12,minmax(0,1fr));padding:16px 12px}main>section{grid-column:span 12!important}}
+@media(max-width:720px){
+  #app{padding:16px 12px}
+  .grid-stack>.grid-stack-item{left:0!important;width:100%!important}
+}
 h2{font-size:14px;margin:0 0 12px;font-weight:600;color:var(--muted)}
 .big{font-size:34px;font-weight:650;line-height:1}
 .big small{font-size:14px;color:var(--muted);font-weight:400;margin-left:6px}
@@ -60,7 +62,8 @@ th{color:var(--muted)}td.n,th.n{text-align:right;font-variant-numeric:tabular-nu
     <a href="/dashboard" style="color:var(--ok); text-decoration:none; border:1px solid var(--ok); padding:4px 8px; border-radius:4px; font-size:12px;">Aggregator</a>
   </div>
 </header>
-<main id="app"></main>
+<main id="app" class="grid-stack"></main>
+<script src="/static/vendor/gridstack-all.min.js"></script>
 <script>
 const $ = s => document.querySelector(s), H = {cpu:[],mem:[],gpu:[],rx:[],tx:[]}, N = 60;
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -76,103 +79,137 @@ function spark(arr, max, cls = '') {
 function dur(s) { const d = Math.floor(s / 86400), h = Math.floor(s % 86400 / 3600), m = Math.floor(s % 3600 / 60); return `${d ? d + 'd ' : ''}${h}h ${m}m` }
 const tcls = (t, hi, cr) => cr && t >= cr ? 'crit' : hi && t >= hi ? 'warn' : t >= 85 ? 'crit' : t >= 70 ? 'warn' : '';
 
-const LAYOUT_KEY = 'server_status_layout_v1';
-const GRID_COLUMNS = 12, GRID_ROW_HEIGHT = 8, GRID_GAP = 12;
-function loadLayout() {
+const LAYOUT_KEY = 'server_status_gridstack_layout_v1';
+const LEGACY_LAYOUT_KEY = 'server_status_layout_v1';
+const app = $('#app');
+let grid = null, gridInteracting = false, currentColumns = 12;
+function readLayout() {
   try {
     const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY));
-    if (saved && Array.isArray(saved.order) && saved.cards && typeof saved.cards === 'object' && !Array.isArray(saved.cards)) return saved;
+    if (saved && saved.layouts && typeof saved.layouts === 'object' && !Array.isArray(saved.layouts)) return saved;
   } catch {}
-  return {order: [], cards: {}};
-}
-const layout = loadLayout();
-let interaction = null;
-function cardSettings(id) {
-  const saved = layout.cards[id] || {};
-  return {columns: Math.max(1, Math.min(GRID_COLUMNS, Number(saved.columns) || 6)), height: saved.height === 2 ? 2 : 1};
-}
-function measureCardRows(card) {
-  card.style.gridRowEnd = 'span 1';
-  return Math.max(1, Math.ceil((card.scrollHeight + GRID_GAP) / (GRID_ROW_HEIGHT + GRID_GAP)));
-}
-function applyCardLayout() {
-  const app = $('#app');
-  const cards = [...app.querySelectorAll(':scope > [data-card-id]')];
-  const order = new Map(layout.order.map((id, i) => [id, i]));
-  cards.sort((a, b) => (order.get(a.dataset.cardId) ?? Infinity) - (order.get(b.dataset.cardId) ?? Infinity));
-  cards.forEach(card => app.appendChild(card));
-  cards.forEach(card => {
-    const settings = cardSettings(card.dataset.cardId);
-    card.style.setProperty('--card-columns', settings.columns);
-    const rows = measureCardRows(card);
-    card.dataset.baseRows = rows;
-    card.style.gridRowEnd = `span ${rows * settings.height}`;
-    if (!card.querySelector('.resize-handle')) {
-      const handle = document.createElement('button');
-      handle.type = 'button';
-      handle.className = 'resize-handle';
-      handle.title = 'Drag to resize: width 1–12 columns, height 1× or 2×';
-      handle.setAttribute('aria-label', 'Resize card');
-      handle.textContent = '↘';
-      card.appendChild(handle);
+  try {
+    const legacy = JSON.parse(localStorage.getItem(LEGACY_LAYOUT_KEY));
+    if (legacy && Array.isArray(legacy.order) && legacy.cards && typeof legacy.cards === 'object') {
+      return {layouts: {'12': legacy.order.map(id => {
+        const card = legacy.cards[id] || {};
+          return {id, w: Math.max(1, Math.min(12, Number(card.columns) || 6)), h: 1, legacyHeight: card.height === 2 ? 2 : 1, autoPosition: true};
+      })}};
     }
-  });
+  } catch {}
+  return {layouts: {}};
+}
+const savedLayout = readLayout();
+function layoutFor(columns) {
+  const items = savedLayout.layouts[String(columns)];
+  return Array.isArray(items) ? items.filter(item => item && typeof item.id === 'string').map(item => {
+    const widget = {
+      id: item.id,
+      w: Math.max(1, Math.min(columns, Number(item.w) || (columns === 1 ? 1 : 6))),
+      h: Math.max(1, Math.min(100, Number(item.h) || 1))
+    };
+    if (item.legacyHeight === 2) widget.legacyHeight = 2;
+    if (Number.isFinite(item.x) && Number.isFinite(item.y)) {
+      widget.x = Math.max(0, Math.min(columns - widget.w, item.x));
+      widget.y = Math.max(0, Math.min(10000, item.y));
+    } else {
+      widget.autoPosition = true;
+    }
+    return widget;
+  }) : null;
 }
 function saveLayout() {
-  const app = $('#app');
-  const activeIds = [...app.querySelectorAll(':scope > [data-card-id]')].map(card => card.dataset.cardId);
-  layout.order = [...activeIds, ...layout.order.filter(id => !activeIds.includes(id))];
-  app.querySelectorAll(':scope > [data-card-id]').forEach(card => {
-    layout.cards[card.dataset.cardId] = {
-      columns: Number(card.style.getPropertyValue('--card-columns')) || 6,
-      height: Number(card.style.gridRowEnd.match(/\d+/)?.[0]) > Number(card.dataset.baseRows) ? 2 : 1
-    };
-  });
-  localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
+  if (!grid) return;
+  savedLayout.layouts[String(grid.getColumn())] = grid.save(false, false).map(item => ({
+    id: item.id, x: item.x || 0, y: item.y || 0, w: item.w || 1, h: item.h || 1
+  }));
+  localStorage.setItem(LAYOUT_KEY, JSON.stringify(savedLayout));
 }
-const app = $('#app');
-app.addEventListener('pointerdown', e => {
-  const card = e.target.closest('[data-card-id]');
-  if (!card || e.button !== 0) return;
-  const resizing = e.target.closest('.resize-handle');
-  if (!resizing && !e.target.closest('h2')) return;
-  interaction = {
-    pointerId: e.pointerId, card, mode: resizing ? 'resize' : 'move',
-    x: e.clientX, y: e.clientY, columns: cardSettings(card.dataset.cardId).columns,
-    height: cardSettings(card.dataset.cardId).height,
-    baseHeight: Number(card.dataset.baseRows) * (GRID_ROW_HEIGHT + GRID_GAP) - GRID_GAP
-  };
-  if (resizing) e.preventDefault();
-  else card.classList.add('is-dragging');
-  app.setPointerCapture(e.pointerId);
-});
-app.addEventListener('pointermove', e => {
-  if (!interaction || e.pointerId !== interaction.pointerId) return;
-  const {card} = interaction;
-  if (interaction.mode === 'move') {
-    const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-card-id]');
-    if (!target || target === card || target.parentElement !== app) return;
-    const rect = target.getBoundingClientRect();
-    app.insertBefore(card, e.clientY < rect.top + rect.height / 2 ? target : target.nextElementSibling);
-    return;
-  }
-  const columnWidth = (app.clientWidth - GRID_GAP * (GRID_COLUMNS - 1)) / GRID_COLUMNS;
-  const columns = Math.max(1, Math.min(GRID_COLUMNS, interaction.columns + Math.round((e.clientX - interaction.x) / (columnWidth + GRID_GAP))));
-  card.style.setProperty('--card-columns', columns);
-  const rows = measureCardRows(card);
-  card.dataset.baseRows = rows;
-  const deltaY = e.clientY - interaction.y;
-  const height = deltaY > interaction.baseHeight / 2 ? 2 : deltaY < -interaction.baseHeight / 2 ? 1 : interaction.height;
-  card.style.gridRowEnd = `span ${rows * height}`;
-});
-function endInteraction(e) {
-  if (!interaction || e.pointerId !== interaction.pointerId) return;
-  interaction.card.classList.remove('is-dragging');
-  interaction = null;
+function toGridWidget(section) {
+  const item = document.createElement('div');
+  item.className = 'grid-stack-item';
+  item.dataset.cardId = section.dataset.cardId;
+  item.setAttribute('gs-id', section.dataset.cardId);
+  const content = document.createElement('div');
+  content.className = 'grid-stack-item-content';
+  section.className = 'status-card';
+  const heading = section.querySelector('h2');
+  if (heading) heading.classList.add('grid-drag-handle');
+  content.appendChild(section);
+  item.appendChild(content);
+  return item;
+}
+function persistAfterInteraction() {
+  gridInteracting = false;
   saveLayout();
 }
-app.addEventListener('pointerup', endInteraction);
-app.addEventListener('pointercancel', endInteraction);
+function setResponsiveColumns() {
+  if (!grid) return;
+  const columns = window.matchMedia('(max-width: 720px)').matches ? 1 : 12;
+  if (columns === currentColumns) return;
+  currentColumns = columns;
+  grid.column(columns, 'moveScale');
+  const layout = layoutFor(columns);
+  if (layout) grid.load(layout);
+}
+window.addEventListener('resize', setResponsiveColumns);
+function syncGrid(html) {
+  const fragment = document.createElement('div');
+  fragment.innerHTML = html;
+  const widgets = [...fragment.querySelectorAll(':scope > section[data-card-id]')].map(toGridWidget);
+  if (!grid) {
+    grid = GridStack.init({
+      auto: false,
+      column: 12,
+      cellHeight: 80,
+      margin: 8,
+      float: false,
+      draggable: {handle: '.grid-drag-handle'},
+      resizable: {handles: 'se'},
+      alwaysShowResizeHandle: 'mobile'
+    }, app);
+    const initialLayout = layoutFor(12);
+    if (initialLayout && !initialLayout.every(item => Number.isFinite(item.x) && Number.isFinite(item.y))) {
+      const order = new Map(initialLayout.map((item, index) => [item.id, index]));
+      widgets.sort((a, b) => (order.get(a.dataset.cardId) ?? Infinity) - (order.get(b.dataset.cardId) ?? Infinity));
+    }
+    widgets.forEach(widget => {
+      const saved = initialLayout?.find(item => item.id === widget.dataset.cardId);
+      const options = saved || {id: widget.dataset.cardId, w: 6, h: 1, autoPosition: true};
+      app.appendChild(widget);
+      grid.makeWidget(widget, options);
+      if (!Number.isFinite(saved?.x) || !Number.isFinite(saved?.y)) {
+        grid.resizeToContent(widget);
+        if (options.legacyHeight === 2) grid.update(widget, {h: widget.gridstackNode.h * 2});
+      }
+    });
+    if (initialLayout?.every(item => Number.isFinite(item.x) && Number.isFinite(item.y))) grid.load(initialLayout);
+    grid.on('dragstart resizestart', () => { gridInteracting = true });
+    grid.on('dragstop resizestop', persistAfterInteraction);
+    currentColumns = 12;
+    setResponsiveColumns();
+    saveLayout();
+    return;
+  }
+  const existing = new Map(grid.getGridItems().map(widget => [widget.dataset.cardId, widget]));
+  const incomingIds = new Set(widgets.map(widget => widget.dataset.cardId));
+  widgets.forEach(widget => {
+    const current = existing.get(widget.dataset.cardId);
+    if (current) {
+      current.querySelector('.status-card').innerHTML = widget.querySelector('.status-card').innerHTML;
+      const heading = current.querySelector('h2');
+      if (heading) heading.classList.add('grid-drag-handle');
+      return;
+    }
+    app.appendChild(widget);
+    const saved = layoutFor(grid.getColumn())?.find(item => item.id === widget.dataset.cardId);
+    grid.makeWidget(widget, saved || {id: widget.dataset.cardId, w: grid.getColumn() === 1 ? 1 : 6, h: 1, autoPosition: true});
+    grid.resizeToContent(widget);
+  });
+  existing.forEach((widget, id) => {
+    if (!incomingIds.has(id)) grid.removeWidget(widget);
+  });
+}
 
 function render(s) {
   $('#host').textContent = s.hostname;
@@ -224,14 +261,13 @@ function render(s) {
     <table><tr><th>Interface</th><th>Address</th><th>State</th><th class="n">Down</th><th class="n">Up</th><th class="n">Total in / out</th><th class="n">Errors / drops</th></tr>
     ${s.net.map(n => `<tr><td>${esc(n.name)}</td><td>${esc(n.ip)}</td><td class="t ${n.up ? '' : 'crit'}">${n.up ? 'Up' + (n.speed ? ' ' + n.speed + ' Mbps' : '') : 'Down'}</td><td class="n">${rate(n.rx_bps)}</td><td class="n">${rate(n.tx_bps)}</td><td class="n">${bytes(n.rx_total)} / ${bytes(n.tx_total)}</td><td class="n">${n.errs} / ${n.drops}</td></tr>`).join('')}</table>
     </div>${spark(H.rx, 0)}${spark(H.tx, 0, 'b')}</section>`;
-  $('#app').innerHTML = h;
-  applyCardLayout();
+    syncGrid(h);
 }
 async function tick() {
   try {
     const s = await (await fetch('/api/stats', {cache: 'no-store'})).json();
     if (!s.ready) throw 0;
-    if (!interaction) render(s);
+    if (!gridInteracting) render(s);
     $('#dot').className = 'on'; $('#conn').textContent = 'Live';
   } catch { $('#dot').className = ''; $('#conn').textContent = 'Disconnected' }
 }

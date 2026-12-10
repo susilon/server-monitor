@@ -12,6 +12,8 @@ A small self-hosted dashboard that shows the live status of the **host** machine
 
 The server works on machines with one or more NVIDIA GPUs, AMD GPUs, or no GPU at all — multi-GPU and multi-socket hosts are fully supported. The GPU section is hidden when no supported GPU is found.
 
+On the single-server status view, cards can be moved and resized on a 12-column GridStack layout. Layouts are saved in the browser; GridStack.js 12.3.3 is bundled locally, so the view does not depend on a third-party CDN.
+
 ## How it works
 
 ```
@@ -134,7 +136,8 @@ server-monitor/
 │   ├── main.py                 # FastAPI backend and host sampling
 │   └── static/                 # dashboard files
 │       ├── index.html          # single-server status view
-│       └── dashboard.html      # multi-server aggregator dashboard
+│       ├── dashboard.html      # multi-server aggregator dashboard
+│       └── vendor/             # locally bundled GridStack.js and MIT license
 ```
 
 ## Security

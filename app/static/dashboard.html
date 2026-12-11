@@ -4,6 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Aggregator Dashboard</title>
+<link rel="stylesheet" href="/static/vendor/gridstack.min.css">
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 <style>
     :root {
@@ -106,10 +107,12 @@
         border: none;
     }
 
-    .grid-container {
-        display: grid;
-        gap: 20px;
-        grid-template-columns: repeat(var(--cards-per-row, 3), minmax(300px, 1fr));
+    #grid {
+        margin: 0 -10px;
+    }
+
+    .grid-stack-item-content {
+        overflow: visible;
     }
 
     .card {
@@ -122,6 +125,8 @@
         display: flex;
         flex-direction: column;
         justify-content: space-between;
+        height: 100%;
+        min-height: 0;
     }
 
     .card-header {
@@ -129,6 +134,7 @@
         justify-content: space-between;
         align-items: flex-start;
         margin-bottom: 16px;
+        cursor: move;
     }
 
     .card h3 {
@@ -308,13 +314,6 @@
     <header>
         <h1>All Servers Dashboard</h1>
         <div class="controls">
-            <select id="layoutSelector">
-                <option value="1">1 card / row</option>
-                <option value="2">2 cards / row</option>
-                <option value="3" selected>3 cards / row</option>
-                <option value="4">4 cards / row</option>
-                <option value="5">5 cards / row</option>
-            </select>
             <button id="themeToggle" class="theme-icon">
                 <span id="themeIcon">
                     <svg id="icon-dark" class="theme-svg" viewBox="0 0 32 32" stroke="currentColor" stroke-width="2" fill="none" transform="translate(4 4)"><path d="M3.32031 11.6835C3.32031 16.6541 7.34975 20.6835 12.3203 20.6835C16.1075 20.6835 19.3483 18.3443 20.6768 15.032C19.6402 15.4486 18.5059 15.6834 17.3203 15.6834C12.3497 15.6834 8.32031 11.654 8.32031 6.68342C8.32031 5.50338 8.55165 4.36259 8.96453 3.32996C5.65605 4.66028 3.32031 7.89912 3.32031 11.6835Z" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -330,7 +329,7 @@
         </div>
     </header>
 
-    <div id="grid" class="grid-container" style="--cards-per-row: 3;"></div>
+    <div id="grid" class="grid-stack"></div>
 
     <!-- Add Server popup -->
     <div id="serverModal" class="modal-backdrop" style="display:none" role="dialog" aria-modal="true" aria-labelledby="serverModalTitle">
@@ -354,9 +353,9 @@
         </div>
     </div>
 
+    <script src="/static/vendor/gridstack-all.min.js"></script>
     <script>
         const grid = document.getElementById('grid');
-        const layoutSelector = document.getElementById('layoutSelector');
         const themeToggle = document.getElementById('themeToggle');
         const themeIcon = document.getElementById('themeIcon');
         const addServerBtn = document.getElementById('addServerBtn');
@@ -386,15 +385,87 @@
         document.body.setAttribute('data-theme', savedTheme);
         updateThemeUI(savedTheme);
 
-        // Layout Management
-        const savedLayout = localStorage.getItem('aggregator_layout') || '3';
-        layoutSelector.value = savedLayout;
-        grid.style.setProperty('--cards-per-row', savedLayout);
+        const GRID_LAYOUT_KEY = 'aggregator_gridstack_layout_v1';
+        let gridStack = null;
+        let currentColumns = 12;
 
-        layoutSelector.addEventListener('change', (e) => {
-            grid.style.setProperty('--cards-per-row', e.target.value);
-            localStorage.setItem('aggregator_layout', e.target.value);
-        });
+        function readGridLayout() {
+            try {
+                const saved = JSON.parse(localStorage.getItem(GRID_LAYOUT_KEY));
+                if (saved && saved.layouts && typeof saved.layouts === 'object' && !Array.isArray(saved.layouts)) {
+                    return saved;
+                }
+            } catch (err) {
+                console.warn('Unable to read saved dashboard layout:', err);
+            }
+            return { layouts: {} };
+        }
+
+        const savedGridLayout = readGridLayout();
+
+        function layoutFor(columns) {
+            const items = savedGridLayout.layouts[String(columns)];
+            if (!Array.isArray(items)) return [];
+            const serverIds = new Set(servers.map(server => server.id));
+            return items.filter(item => item && typeof item.id === 'string' && serverIds.has(item.id)).map(item => {
+                const w = Math.max(1, Math.min(columns, Number(item.w) || (columns === 1 ? 1 : 4)));
+                return {
+                    id: item.id,
+                    x: Math.max(0, Math.min(columns - w, Number(item.x) || 0)),
+                    y: Math.max(0, Number(item.y) || 0),
+                    w,
+                    h: Math.max(1, Math.min(100, Number(item.h) || 6))
+                };
+            });
+        }
+
+        function saveGridLayout() {
+            if (!gridStack) return;
+            savedGridLayout.layouts[String(gridStack.getColumn())] = gridStack.save(false, false).map(item => ({
+                id: item.id,
+                x: item.x || 0,
+                y: item.y || 0,
+                w: item.w || 1,
+                h: item.h || 1
+            }));
+            try {
+                localStorage.setItem(GRID_LAYOUT_KEY, JSON.stringify(savedGridLayout));
+            } catch (err) {
+                console.error('Unable to save dashboard layout:', err);
+            }
+        }
+
+        function setResponsiveColumns() {
+            if (!gridStack) return;
+            const columns = window.matchMedia('(max-width: 720px)').matches ? 1 : 12;
+            if (columns === currentColumns) return;
+            currentColumns = columns;
+            gridStack.column(columns, 'moveScale');
+            const savedItems = new Map(layoutFor(columns).map(item => [item.id, item]));
+            const layout = gridStack.save(false, false).map(item => ({
+                ...item,
+                ...(savedItems.get(item.id) || {})
+            }));
+            gridStack.load(layout, false);
+            saveGridLayout();
+        }
+
+        function initGridStack() {
+            if (gridStack) return;
+            gridStack = GridStack.init({
+                auto: false,
+                column: 12,
+                cellHeight: 80,
+                margin: 10,
+                float: false,
+                draggable: { handle: '.card-header', cancel: '.remove-btn, a' },
+                resizable: { handles: 'se' }
+            }, grid);
+            gridStack.on('dragstop resizestop', saveGridLayout);
+            currentColumns = 12;
+        }
+
+        window.addEventListener('resize', setResponsiveColumns);
 
         // Server Management (Add Server popup)
         function openServerModal() {
@@ -435,7 +506,6 @@
         document.getElementById('exportSettingsBtn').addEventListener('click', () => {
             const settings = {
                 theme: localStorage.getItem('aggregator_theme') || 'dark',
-                layout: localStorage.getItem('aggregator_layout') || '3',
                 servers: JSON.parse(localStorage.getItem('monitored_servers') || '[]')
             };
             const blob = new Blob([JSON.stringify(settings, null, 2)], { type: 'application/json' });
@@ -463,11 +533,6 @@
                         document.body.setAttribute('data-theme', settings.theme);
                         localStorage.setItem('aggregator_theme', settings.theme);
                         updateThemeUI(settings.theme);
-                    }
-                    if (settings.layout) {
-                        layoutSelector.value = settings.layout.toString();
-                        grid.style.setProperty('--cards-per-row', settings.layout.toString());
-                        localStorage.setItem('aggregator_layout', settings.layout.toString());
                     }
                     if (settings.servers) {
                         servers = settings.servers;
@@ -550,15 +615,23 @@ function formatBytes(bytes, decimals = 2) {
 }
 
         async function renderDashboard() {
+            initGridStack();
+            if (gridStack.getGridItems().length) saveGridLayout();
+            Object.values(charts).forEach(chart => chart.destroy());
             charts = {};
             histories = {};
             pollTimers.forEach(clearInterval); // stop polls from the previous render
             pollTimers = [];
             initDefaults();
-            grid.innerHTML = '';
+            gridStack.getGridItems().forEach(widget => gridStack.removeWidget(widget));
 
             for (const srv of servers) {
-                const card = document.createElement('div');
+                const widget = document.createElement('div');
+                widget.className = 'grid-stack-item';
+                widget.setAttribute('gs-id', srv.id);
+                const content = document.createElement('div');
+                content.className = 'grid-stack-item-content';
+                const card = document.createElement('article');
                 card.className = 'card';
                 card.innerHTML = `
                         <div class="card-header">
@@ -587,7 +660,16 @@ function formatBytes(bytes, decimals = 2) {
                         <a href="http://${srv.ip}:${srv.port}" target="_blank" rel="noopener" class="detail-link">Detail View</a>
                     </div>
                 `;
-                grid.appendChild(card);
+                content.appendChild(card);
+                widget.appendChild(content);
+                const saved = layoutFor(gridStack.getColumn()).find(item => item.id === srv.id);
+                grid.appendChild(widget);
+                gridStack.makeWidget(widget, saved || {
+                    id: srv.id,
+                    w: gridStack.getColumn() === 1 ? 1 : 4,
+                    h: 6,
+                    autoPosition: true
+                });
 
                 const statsDiv = card.querySelector(`#stats-${srv.id}`);
                 const dot = card.querySelector(`#dot-${srv.id}`);
@@ -700,6 +782,8 @@ function formatBytes(bytes, decimals = 2) {
                 poll();
                 pollTimers.push(setInterval(poll, 2000));
             }
+            setResponsiveColumns();
+            saveGridLayout();
         }
 
         renderDashboard();
